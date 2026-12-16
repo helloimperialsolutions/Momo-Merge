@@ -10,7 +10,7 @@
 # Then run this workflow once (Run workflow). From then on, run it after
 # every push that should reach the site, or change `on:` to push:branches:main.
 #
-# What gets published: root index.html, .nojekyll, www/** (game + policies).
+# What gets published: root index.html, .nojekyll, app-ads.txt, www/** (game + policies).
 # What stays PRIVATE: tests/, scripts/, design/, preview/, server/, docs.
 name: Deploy site to GitHub Pages (lean artifact)
 
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   deploy:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -41,6 +41,8 @@ jobs:
           mkdir -p site
           cp index.html site/
           cp .nojekyll site/
+          # AdMob app-ads.txt — root of games.imperialsolutions.org (ad verification)
+          cp app-ads.txt site/
           cp -r www site/
           # CNAME (custom domain games.imperialsolutions.org) zero bina
           # Pages ka domain reset/pause ho jata hai — include karna ZARURI.

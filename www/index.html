@@ -2810,14 +2810,14 @@ function detectHost(){
   return "demo";
 }
 var HOST=detectHost();
-/* ============ TESTERS-PHASE AD SKIP (closed alpha) ========================
-   While the 12-tester / 14-day Play gate is running, testers get the FULL
-   game without any ad gate: every rewarded grab (powers, diamonds, continue)
-   pays out INSTANTLY, interstitials never fire, and no banner reserves space.
-   Set this to FALSE before the public production release -- ads come back
-   everywhere through this one switch. Bridge side: www/admob-bridge.js reads
-   window.FM_TESTERS_SKIP_ADS and never initialises the SDK while it is on. */
-window.FM_TESTERS_SKIP_ADS=true;
+/* ============ TESTERS-PHASE AD SKIP (closed alpha only) ==================
+   The closed-alpha build shipped with this ON so the 12 testers could play
+   every feature without ad gates. Google Play production access was granted
+   on 16 Dec 2026, so the flag is now OFF: rewarded ads, game-over
+   interstitials and the native banner are live through this one switch.
+   Bridge side: www/admob-bridge.js reads window.FM_TESTERS_SKIP_ADS and
+   skips all SDK init while it is on; with it off the real AdMob units run. */
+window.FM_TESTERS_SKIP_ADS=false;
 function adsSkipped(){ return !!window.FM_TESTERS_SKIP_ADS; }
 
 /* Snapshot the state we came from. The game can legitimately be paused before

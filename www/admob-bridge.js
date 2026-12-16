@@ -38,12 +38,11 @@
     // Plugin not installed -> do nothing, so detectHost() falls back to demo.
     if (!P || typeof P.prepareRewardVideoAd !== "function") return;
 
-    /* TESTERS PHASE: index.html sets window.FM_TESTERS_SKIP_ADS=true for the
-       closed-alpha build -- rewards are granted in-game with no ad sdk. The
-       bridge bows out BEFORE init/consent, so the UMP form and the AdMob SDK
-       never even wake up: nothing loads, nothing shows, nothing overlaps.
-       PRODUCTION: index.html flips the same flag to false; this file does not
-       need its own switch.                                                  */
+    /* PRODUCTION: index.html ships window.FM_TESTERS_SKIP_ADS=false, so this
+       bridge continues and initialises the real AdMob SDK + UMP consent. The
+       guard stays for the old closed-alpha flag / rollback: if it is ever set
+       true, the bridge bows out BEFORE init/consent so the UMP form and the
+       AdMob SDK never wake up.                                              */
     if (window.FM_TESTERS_SKIP_ADS) return;
 
     /* Owner's real AdMob units (confirmed 6 Nov 2026) -- the rewarded unit

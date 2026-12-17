@@ -24,7 +24,8 @@
    Verified against @capacitor-community/admob@7.2.0:
      - plugin global name ............ 'AdMob'  (Capacitor.Plugins.AdMob)
      - methods ....................... initialize / prepareRewardVideoAd /
-                                       showRewardVideoAd
+                                       showRewardVideoAd / requestConsentInfo /
+                                       showConsentForm / showBanner
      - reward event string ........... 'onRewardedVideoAdReward'
    NOTE: this bridge can only be fully exercised on a real device with real ad
    unit ids; it cannot be verified in the headless test harness.            */
@@ -58,56 +59,293 @@
     window.FM_ADMOB_BANNER =
       window.FM_ADMOB_BANNER || "ca-app-pub-5002697332409715/4472074881";
 
+    var TAG = "[FMAdMob]";
+    function diag(level) {
+      try {
+        var args = Array.prototype.slice.call(arguments, 1);
+        args.unshift(TAG);
+        var c = window.console || console;
+        if (level === "warn" && c.warn) c.warn.apply(c, args);
+        else if (c.log) c.log.apply(c, args);
+      } catch (e) {}
+    }
+    function errText(e) {
+      if (!e) return "unknown error";
+      if (typeof e === "string") return e;
+      return e.message || String(e);
+    }
+
     /* The community plugin must be initialized once before prepare/show.
-       initializeForTesting:true forces test ads even with production ids --
-       handy while you build; flip to false for a real release.              */
+       initializeForTesting:false keeps the real production units. It is called
+       only AFTER UMP consent allows ad requests (same order as Google's UMP
+       sample: consent first, then MobileAds.initialize).                    */
     var initPromise = null;
     function ensureInit() {
       if (!initPromise) {
         initPromise = Promise.resolve()
           .then(function () { return P.initialize({ initializeForTesting: false }); })
-          .catch(function () { /* already initialized is fine */ });
+          .catch(function (e) {
+            /* "already initialized" is harmless; log anything else for adb. */
+            diag("warn", "initialize failed:", errText(e));
+          });
       }
       return initPromise;
     }
 
-    /* The reward itself is delivered by an event, not by the show() promise
-       (which resolves when the ad closes). Track it so we only pay out when
-       the viewer actually earned it.                                        */
-    var earned = false;
-    try {
-      P.addListener("onRewardedVideoAdReward", function () { earned = true; });
-    } catch (e) {}
-
     /* --- UMP consent (GDPR/EEA) gate -------------------------------------
        Google REQUIRES a consent flow for users in the EEA/UK. The plugin
        exposes Google's UMP SDK: requestConsentInfo() fetches the consent
-       status from AdMob's message config (AdMob console → Privacy &
+       status from AdMob's message config (AdMob console -> Privacy &
        messaging), showConsentForm() shows it if a form is available.
-       Every ad call now fails closed: no consent, no ad request.            */
+       Every ad call fails closed: no consent, no ad request.
+
+       CRITICAL Android detail (7.2.0): AdConsentExecutor reads debugGeography
+       with call.getInt("debugGeography") and unboxes it straight into
+       ConsentDebugSettings.Builder.setDebugGeography(int). Passing the string
+       "DISABLED" made getInt() return null -> NullPointerException -> the
+       plugin rejected requestConsentInfo() on EVERY Android device, so the
+       gate below always failed (no rewarded, no interstitial, no banner).
+       The option is an integer enum: 0 DISABLED, 1 EEA, 2 NOT_EEA, 3 US,
+       4 OTHER. We pass 0 (DISABLED) so the real device region decides.     */
+    var DEBUG_GEOGRAPHY_DISABLED = 0;
     var consentDone = false;
-    function ensureConsent() {
-      if (consentDone) return Promise.resolve(true);
+    var consentPromise = null;
+    var consentFormShown = false;
+
+    function requestConsentInfo() {
       /* plugin without UMP support (old version) -> treat as consented, the
          game must never break because the gate is missing */
-      if (typeof P.requestConsentInfo !== "function") { consentDone = true; return Promise.resolve(true); }
-      return ensureInit().then(function () {
-        return P.requestConsentInfo({ debugGeography: "DISABLED", tagForUnderAgeOfConsent: false });
-      }).then(function (info) {
-        if (info && info.canRequestAds) { consentDone = true; return true; }
-        if (info && info.isConsentFormAvailable && typeof P.showConsentForm === "function") {
-          return P.showConsentForm().then(function (i2) {
+      if (typeof P.requestConsentInfo !== "function") {
+        return Promise.resolve({ canRequestAds: true });
+      }
+      return Promise.resolve(P.requestConsentInfo({
+        debugGeography: DEBUG_GEOGRAPHY_DISABLED,
+        tagForUnderAgeOfConsent: false
+      }));
+    }
+
+    function ensureConsent() {
+      if (consentDone) return Promise.resolve(true);
+      if (consentPromise) return consentPromise;
+      consentPromise = requestConsentInfo().then(function (info) {
+        diag("log", "consent info:",
+          "status=" + (info && info.status),
+          "canRequestAds=" + !!(info && info.canRequestAds),
+          "formAvailable=" + !!(info && info.isConsentFormAvailable));
+        if (info && info.canRequestAds) {
+          consentDone = true;
+          return true;
+        }
+        /* Show the form once per app session when UMP says one is needed.
+           If the player declines, later ad taps fail fast instead of
+           re-opening the consent form over and over. */
+        if (!consentFormShown && info && info.isConsentFormAvailable &&
+            typeof P.showConsentForm === "function") {
+          consentFormShown = true;
+          return Promise.resolve(P.showConsentForm()).then(function (i2) {
+            diag("log", "consent form result:",
+              "canRequestAds=" + !!(i2 && i2.canRequestAds));
             consentDone = !!(i2 && i2.canRequestAds);
             return consentDone;
+          }, function (e) {
+            /* The form failed to load/show (not a player decline) -- let a
+               later ad tap try again instead of latching the failure. */
+            consentFormShown = false;
+            throw e;
           });
         }
+        diag("warn", "consent not granted (canRequestAds=false, formAvailable=" +
+          !!(info && info.isConsentFormAvailable) + ")");
         return false;
-      }).catch(function () { return false; });
+      }).catch(function (e) {
+        /* Transient UMP/network error: fail closed for this attempt, but do
+           not latch, so the next ad tap retries the consent update. */
+        diag("warn", "consent request failed:", errText(e));
+        return false;
+      }).then(function (ok) {
+        consentPromise = null;
+        return ok;
+      });
+      return consentPromise;
     }
+
     function gate(fn) {
       return ensureConsent().then(function (ok) {
         if (!ok) return Promise.reject(new Error("admob: consent not granted / no consent form available"));
-        return fn();
+        return ensureInit().then(fn);
+      });
+    }
+
+    /* --- rewarded-ad event tracking --------------------------------------
+       The Android plugin resolves showRewardVideoAd() only inside the reward
+       callback, and its FullScreenContentCallback only *notifies* on dismiss
+       or failed-to-show (the promise never settles). Without these listeners
+       a user who closed a rewarded ad early left the JS promise pending
+       forever. Track the events ourselves and always settle the wrapper.  */
+    var rewardShow = null;
+
+    function settleReward(ok, reason) {
+      var st = rewardShow;
+      if (!st || st.settled) return;
+      st.settled = true;
+      if (st.timer) { try { clearTimeout(st.timer); } catch (e) {} }
+      rewardShow = null;
+      if (ok) st.resolve(true);
+      else st.reject(new Error(reason || "rewarded-ad: no reward earned"));
+    }
+
+    /* addListener may throw or return a rejected promise; neither may ever
+       surface as an unhandled rejection or break the ad flow. */
+    function on(event, fn) {
+      try {
+        var h = P.addListener(event, fn);
+        if (h && typeof h.catch === "function") {
+          h.catch(function (e) { diag("warn", "listener " + event + " failed:", errText(e)); });
+        }
+      } catch (e) {
+        diag("warn", "listener " + event + " failed:", errText(e));
+      }
+    }
+
+    if (typeof P.addListener === "function") {
+      on("onRewardedVideoAdReward", function () {
+        if (!rewardShow || rewardShow.settled) return;
+        rewardShow.earned = true;
+        diag("log", "rewarded ad: reward earned");
+        /* Tiny beat so the plugin's own resolve lands first; payout is
+           driven by the earned flag, never by promise resolution alone. */
+        setTimeout(function () {
+          if (rewardShow && rewardShow.earned) settleReward(true);
+        }, 150);
+      });
+      on("onRewardedVideoAdDismissed", function () {
+        if (!rewardShow) return;
+        var st = rewardShow;
+        diag("log", "rewarded ad: dismissed (earned=" + !!st.earned + ")");
+        setTimeout(function () {
+          if (rewardShow !== st) return;
+          if (st.earned) settleReward(true);
+          else settleReward(false, "rewarded-ad: closed before reward");
+        }, 250);
+      });
+      on("onRewardedVideoAdFailedToShow", function (err) {
+        diag("warn", "rewarded ad failed to show:", err && err.message ? err.message : "");
+        settleReward(false, "rewarded-ad: failed to show");
+      });
+    }
+
+    function showRewardVideoAd() {
+      return ensureInit().then(function () {
+        return new Promise(function (resolve, reject) {
+          if (rewardShow) settleReward(false, "rewarded-ad: superseded");
+          var st = { earned: false, settled: false, resolve: resolve, reject: reject, timer: null };
+          rewardShow = st;
+          /* Hard safety net: no matter what the native side does, the game
+             promise settles within 10 minutes. */
+          st.timer = setTimeout(function () {
+            if (rewardShow === st) settleReward(false, "rewarded-ad: timed out");
+          }, 600000);
+          var p;
+          try {
+            p = P.showRewardVideoAd();
+          } catch (e) {
+            if (rewardShow === st) settleReward(false, errText(e));
+            return;
+          }
+          Promise.resolve(p).then(function () {
+            /* Plugin resolves when the reward event fires. */
+            if (rewardShow !== st) return;
+            st.earned = true;
+            setTimeout(function () {
+              if (rewardShow === st) settleReward(true);
+            }, 150);
+          }, function (e) {
+            if (rewardShow === st) settleReward(false, errText(e));
+          });
+        });
+      });
+    }
+
+    /* --- banner lifecycle --------------------------------------------------
+       showBanner() resolves when the native AdView is created, BEFORE the ad
+       actually loads. Reserving 64px straight away left a dead gap whenever
+       the banner failed to fill. Now the padding class is applied on
+       bannerAdLoaded / a positive bannerAdSizeChanged and removed on failure
+       or hide; a failed load gets two quiet retries (45s apart).            */
+    var bannerRequested = false;
+    var bannerId = "";
+    var bannerVisible = false;
+    var bannerRetryTimer = null;
+    var bannerRetryCount = 0;
+
+    function setBannerClass(on) {
+      try {
+        if (on) {
+          if (!document.getElementById("fm-banner-css")) {
+            var stEl = document.createElement("style");
+            stEl.id = "fm-banner-css";
+            stEl.textContent = "body.fm-banner-on #app{padding-bottom:64px}" +
+                               "body.fm-banner-on .ov.home{padding-bottom:64px}";
+            document.head.appendChild(stEl);
+          }
+          document.body.classList.add("fm-banner-on");
+        } else {
+          document.body.classList.remove("fm-banner-on");
+        }
+      } catch (e) {}
+      if (bannerVisible !== on) {
+        bannerVisible = on;
+        setTimeout(function () {
+          try { window.dispatchEvent(new Event("resize")); } catch (e) {}
+        }, 250);
+      }
+    }
+
+    function scheduleBannerRetry() {
+      if (!bannerRequested || bannerRetryTimer || bannerRetryCount >= 2) return;
+      bannerRetryCount++;
+      diag("log", "banner retry " + bannerRetryCount + " scheduled in 45s");
+      bannerRetryTimer = setTimeout(function () {
+        bannerRetryTimer = null;
+        if (!bannerRequested) return;
+        requestBanner(bannerId);
+      }, 45000);
+    }
+
+    function requestBanner(id) {
+      bannerId = id || window.FM_ADMOB_BANNER || "";
+      return ensureInit().then(function () {
+        return P.showBanner({
+          adId: bannerId,
+          adSize: "ADAPTIVE_BANNER",
+          position: "BOTTOM_CENTER",
+          isTesting: false
+        });
+      }).then(function () {
+        diag("log", "banner view created (waiting for load)");
+      }).catch(function (e) {
+        diag("warn", "showBanner failed:", errText(e));
+        setBannerClass(false);
+        scheduleBannerRetry();
+      });
+    }
+
+    if (typeof P.addListener === "function") {
+      on("bannerAdLoaded", function () {
+        diag("log", "banner loaded");
+        bannerRetryCount = 0;
+        setBannerClass(true);
+      });
+      on("bannerAdSizeChanged", function (size) {
+        if (size && size.height > 0) {
+          bannerRetryCount = 0;
+          setBannerClass(true);
+        }
+      });
+      on("bannerAdFailedToLoad", function (err) {
+        diag("warn", "banner failed to load:", err && err.message ? err.message : "");
+        setBannerClass(false);
+        scheduleBannerRetry();
       });
     }
 
@@ -117,40 +355,38 @@
         var id = (o && o.adId) || window.FM_ADMOB_INTERSTITIAL;
         return gate(function () {
           return P.prepareInterstitial({ adId: id, isTesting: false });
+        }).catch(function (e) {
+          diag("warn", "prepareInterstitial failed:", errText(e));
+          throw e;
         });
       },
       showInterstitial: function () {
         return ensureInit().then(function () { return P.showInterstitial(); });
       },
-      /* --- persistent bottom banner: reserve WebView space so the banner
-             never covers the evolution strip / buttons, then reload layout --- */
+      /* --- persistent bottom banner: reserve WebView space only once the
+             banner is really visible, then reload layout --- */
       showBanner: function (o) {
+        bannerRequested = true;
+        bannerRetryCount = 0;
+        if (bannerRetryTimer) {
+          try { clearTimeout(bannerRetryTimer); } catch (e) {}
+          bannerRetryTimer = null;
+        }
+        var id = (o && o.adId) || window.FM_ADMOB_BANNER;
         return ensureConsent().then(function (ok) {
           if (!ok) return;
-          var id = (o && o.adId) || window.FM_ADMOB_BANNER;
-          return ensureInit()
-          .then(function () {
-            return P.showBanner({ adId: id, adSize: "ADAPTIVE_BANNER", position: "BOTTOM_CENTER", isTesting: false });
-          })
-          .then(function () {
-            try {
-              if (!document.getElementById("fm-banner-css")) {
-                var st = document.createElement("style");
-                st.id = "fm-banner-css";
-                st.textContent = "body.fm-banner-on #app{padding-bottom:64px}" +
-                                 "body.fm-banner-on .ov.home{padding-bottom:64px}";
-                document.head.appendChild(st);
-              }
-              document.body.classList.add("fm-banner-on");
-              setTimeout(function () {
-                window.dispatchEvent(new Event("resize"));
-              }, 400);
-            } catch (e) {}
-          });
+          return requestBanner(id);
         });
       },
       hideBanner: function () {
-        return ensureInit().then(function () { return P.hideBanner(); });
+        bannerRequested = false;
+        if (bannerRetryTimer) {
+          try { clearTimeout(bannerRetryTimer); } catch (e) {}
+          bannerRetryTimer = null;
+        }
+        setBannerClass(false);
+        return ensureInit().then(function () { return P.hideBanner(); })
+          .catch(function (e) { diag("warn", "hideBanner failed:", errText(e)); });
       },
       /* future-proof hook: a "Privacy options" entry point (AdMob
          "Privacy & messaging" config) can call this from game settings */
@@ -162,21 +398,13 @@
       prepareRewardVideoAd: function (o) {
         var id = (o && o.adId) || window.FM_ADMOB_REWARDED;
         return gate(function () {
-          return P.prepareRewardVideoAd({ adId: id });
+          return P.prepareRewardVideoAd({ adId: id, isTesting: false });
+        }).catch(function (e) {
+          diag("warn", "prepareRewardVideoAd failed:", errText(e));
+          throw e;
         });
       },
-      showRewardVideoAd: function () {
-        earned = false;
-        return P.showRewardVideoAd().then(function () {
-          // Give the reward event a beat to land, then pay out only if earned.
-          return new Promise(function (resolve, reject) {
-            setTimeout(function () {
-              if (earned) resolve(true);
-              else reject(new Error("rewarded-ad: no reward earned"));
-            }, 300);
-          });
-        });
-      }
+      showRewardVideoAd: showRewardVideoAd
     };
   } catch (e) {
     /* Never let ad setup break the game. If anything throws, window.AdMob is

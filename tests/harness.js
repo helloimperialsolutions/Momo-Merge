@@ -2664,6 +2664,557 @@ phase("O", "Watermelon rain pop + MELON FUSION trade-up");
   }
 }
 
+/* ================================================================== PHASE P */
+/* AdMob bridge regression suite (www/admob-bridge.js).
+   The bridge only activates inside a native Capacitor shell, so every
+   scenario loads the REAL shipped file into a fresh vm sandbox with a stubbed
+   Capacitor.Plugins.AdMob. Timers are a hand-driven virtual clock: the
+   bridge's 150ms / 250ms / 45s / 10min timers must never fire on their own.
+
+   Regression pinned here: Android's AdConsentExecutor reads debugGeography
+   with call.getInt() and unboxes it straight into an int setter. The old
+   bridge sent the STRING "DISABLED" -> NullPointerException in native code
+   -> requestConsentInfo() rejected on every Android device -> consent gate
+   always false -> not a single rewarded/interstitial/banner request ever
+   reached the AdMob SDK.                                                */
+pending.push(async () => {
+  phase("P", "AdMob bridge (consent gate, rewarded events, banner lifecycle)");
+  const BRIDGE_SRC = fs.readFileSync(path.join(HERE, "..", "www", "admob-bridge.js"), "utf8");
+
+  function makeClock() {
+    let now = 0, seq = 0;
+    const q = new Map();
+    return {
+      setTimeout(fn, ms) {
+        const id = ++seq;
+        q.set(id, { at: now + (ms || 0), fn });
+        return id;
+      },
+      clearTimeout(id) { q.delete(id); },
+      tick(ms) {
+        const target = now + ms;
+        for (;;) {
+          let pick = null;
+          for (const [id, t] of q) {
+            if (t.at <= target && (!pick || t.at < pick.t.at)) pick = { id, t };
+          }
+          if (!pick) break;
+          q.delete(pick.id);
+          now = pick.t.at;
+          pick.t.fn();
+        }
+        now = target;
+      },
+      pending() { return q.size; },
+    };
+  }
+
+  /* Build one isolated bridge instance. cfg overrides any plugin handler by
+     name (each receives the call args and returns a promise), or sets:
+       native:false        -> not a Capacitor native shell
+       skipAds:true        -> window.FM_TESTERS_SKIP_ADS on
+       plugin:false        -> Capacitor.Plugins.AdMob missing
+       omit:[names]        -> plugin method missing (old plugin shape)
+       rawIds:true         -> leave FM_ADMOB_* unset (test bridge defaults) */
+  function loadBridge(cfg) {
+    cfg = cfg || {};
+    const calls = [], listeners = {}, dispatched = [], logs = [];
+    const classes = new Set(), els = {};
+    const clock = makeClock();
+    const sandbox = {
+      console: {
+        log: (...a) => logs.push({ level: "log", msg: a.join(" ") }),
+        warn: (...a) => logs.push({ level: "warn", msg: a.join(" ") }),
+        error: (...a) => logs.push({ level: "error", msg: a.join(" ") }),
+      },
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      Event: function Event(type) { this.type = type; },
+      dispatchEvent: (ev) => { dispatched.push(ev && ev.type); return true; },
+      document: {
+        body: {
+          classList: {
+            add: (c) => classes.add(c),
+            remove: (c) => classes.delete(c),
+            contains: (c) => classes.has(c),
+          },
+        },
+        head: { appendChild: (el) => { if (el && el.id) els[el.id] = el; } },
+        getElementById: (id) => els[id] || null,
+        createElement: (tag) => ({ tagName: String(tag).toUpperCase(), id: "", textContent: "" }),
+      },
+      FM_TESTERS_SKIP_ADS: cfg.skipAds === true,
+      Capacitor: {
+        isNativePlatform: () => cfg.native !== false,
+        Plugins: {},
+      },
+    };
+    if (!cfg.rawIds) {
+      sandbox.FM_ADMOB_REWARDED = "ca-app-pub-TEST/REWARDED";
+      sandbox.FM_ADMOB_INTERSTITIAL = "ca-app-pub-TEST/INTER";
+      sandbox.FM_ADMOB_BANNER = "ca-app-pub-TEST/BANNER";
+    }
+    sandbox.window = sandbox;
+    sandbox.globalThis = sandbox;
+
+    const handlers = {
+      initialize: () => Promise.resolve(),
+      requestConsentInfo: () => Promise.resolve({
+        status: "NOT_REQUIRED", canRequestAds: true, isConsentFormAvailable: false,
+      }),
+      showConsentForm: () => Promise.resolve({ status: "OBTAINED", canRequestAds: true }),
+      prepareRewardVideoAd: () => Promise.resolve({ adUnitId: "reward" }),
+      /* Android resolves showRewardVideoAd only inside the reward callback;
+         modelling the pending promise is the whole point of the event tests. */
+      showRewardVideoAd: () => new Promise(() => {}),
+      prepareInterstitial: () => Promise.resolve({ adUnitId: "inter" }),
+      showInterstitial: () => Promise.resolve(),
+      showBanner: () => Promise.resolve(),
+      hideBanner: () => Promise.resolve(),
+      showPrivacyOptionsForm: () => Promise.resolve(),
+    };
+    for (const k of Object.keys(cfg)) {
+      if (typeof cfg[k] === "function" && k in handlers) handlers[k] = cfg[k];
+    }
+    const plugin = {};
+    for (const name of Object.keys(handlers)) {
+      plugin[name] = function () {
+        calls.push({ name, args: Array.prototype.slice.call(arguments) });
+        return handlers[name].apply(null, arguments);
+      };
+    }
+    plugin.addListener = function (event, fn) {
+      (listeners[event] = listeners[event] || []).push(fn);
+      return Promise.resolve({ remove: () => Promise.resolve() });
+    };
+    if (cfg.omit) cfg.omit.forEach((name) => { delete plugin[name]; });
+    if (cfg.plugin !== false) sandbox.Capacitor.Plugins.AdMob = plugin;
+
+    vm.runInContext(BRIDGE_SRC, vm.createContext(sandbox), { filename: "admob-bridge.js" });
+
+    return {
+      sandbox,
+      calls,
+      listeners,
+      emit: (event, payload) => (listeners[event] || []).forEach((fn) => fn(payload)),
+      clock,
+      dispatched,
+      logs,
+      classes,
+      els,
+      AdMob: sandbox.AdMob,
+      named: (name) => calls.filter((c) => c.name === name),
+      last: (name) => {
+        const a = calls.filter((c) => c.name === name);
+        return a.length ? a[a.length - 1] : null;
+      },
+      names: () => calls.map((c) => c.name),
+    };
+  }
+
+  /* --- P1: guards + shipped production defaults -------------------------- */
+  {
+    const web = loadBridge({ native: false });
+    ok(web.AdMob === undefined && web.calls.length === 0, "bridge is inert outside a native Capacitor shell");
+    const skip = loadBridge({ skipAds: true });
+    ok(skip.AdMob === undefined && skip.calls.length === 0, "FM_TESTERS_SKIP_ADS=true keeps the SDK asleep");
+    const none = loadBridge({ plugin: false });
+    ok(none.AdMob === undefined, "a missing AdMob plugin leaves the demo host untouched");
+    const old = loadBridge({ omit: ["prepareRewardVideoAd"] });
+    ok(old.AdMob === undefined, "an incompatible plugin (no prepareRewardVideoAd) leaves the bridge off");
+    const real = loadBridge({ rawIds: true });
+    ok(real.sandbox.FM_ADMOB_REWARDED === "ca-app-pub-5002697332409715/7199766849" &&
+       real.sandbox.FM_ADMOB_INTERSTITIAL === "ca-app-pub-5002697332409715/5362484723" &&
+       real.sandbox.FM_ADMOB_BANNER === "ca-app-pub-5002697332409715/4472074881",
+       "default unit ids are the real production units");
+    ok(!!real.AdMob && ["prepareRewardVideoAd", "showRewardVideoAd", "prepareInterstitial",
+       "showInterstitial", "showBanner", "hideBanner"].every((m) => typeof real.AdMob[m] === "function"),
+       "window.AdMob exposes the full game-facing interface");
+  }
+  pass("guards: bridge only wakes on a native shell with the AdMob plugin");
+
+  /* --- P2: UMP consent shape + order (the Android NPE root cause) -------- */
+  {
+    /* Consent is answered by hand so we can observe what runs while it is
+       still in flight: nothing may touch the AdMob SDK before consent. */
+    let resolveConsent = null;
+    const B = loadBridge({
+      requestConsentInfo: () => new Promise((res) => { resolveConsent = res; }),
+    });
+    let prepared = false;
+    const p = B.AdMob.prepareRewardVideoAd({ adId: "ca-app-pub-TEST/REWARDED" })
+      .then(() => { prepared = true; });
+    await flush();
+    const rc = B.last("requestConsentInfo");
+    ok(!!rc, "prepareRewardVideoAd asks UMP for consent info first");
+    const opt = (rc && rc.args[0]) || {};
+    ok(opt.debugGeography === 0 && typeof opt.debugGeography === "number",
+       `debugGeography is the NUMBER 0 (got ${JSON.stringify(opt.debugGeography)}, ${typeof opt.debugGeography})`);
+    ok(opt.tagForUnderAgeOfConsent === false, "tagForUnderAgeOfConsent is passed as boolean false");
+    ok(!/debugGeography\s*:\s*["']/.test(BRIDGE_SRC), "the bridge source never sends debugGeography as a string");
+    ok(B.named("initialize").length === 0, "AdMob initialize does NOT run before consent resolves");
+    ok(B.named("prepareRewardVideoAd").length === 0, "no ad prepare before consent");
+    resolveConsent({ status: "NOT_REQUIRED", canRequestAds: true, isConsentFormAvailable: false });
+    await flush(); await p; await flush();
+    ok(prepared, "prepare resolves once consent allows ad requests");
+    const names = B.names();
+    ok(names.indexOf("requestConsentInfo") >= 0 &&
+       names.indexOf("requestConsentInfo") < names.indexOf("initialize") &&
+       names.indexOf("initialize") < names.indexOf("prepareRewardVideoAd"),
+       `order is consent -> initialize -> prepare (${names.join(" -> ")})`);
+    ok(B.named("initialize").length === 1, "SDK initialize runs exactly once");
+    ok(B.last("initialize").args[0].initializeForTesting === false,
+       "initialize uses real ads (initializeForTesting:false)");
+    ok(B.last("prepareRewardVideoAd").args[0].adId === "ca-app-pub-TEST/REWARDED" &&
+       B.last("prepareRewardVideoAd").args[0].isTesting === false,
+       "rewarded prepare gets the unit id with isTesting:false");
+  }
+  pass("consent: numeric debugGeography, initialize after consent, production flags");
+
+  /* --- P3: consent gate failures fail closed ----------------------------- */
+  {
+    const B = loadBridge({
+      requestConsentInfo: () => Promise.resolve({ status: "REQUIRED", canRequestAds: false, isConsentFormAvailable: false }),
+    });
+    let err = null;
+    B.AdMob.prepareRewardVideoAd().catch((e) => { err = e; });
+    await flush();
+    ok(!!err && /consent/.test(err.message), "canRequestAds=false rejects the rewarded prepare");
+    ok(B.named("initialize").length === 0, "no SDK initialize without consent");
+    ok(B.named("prepareRewardVideoAd").length === 0, "no rewarded request without consent");
+    await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
+    await flush();
+    ok(B.named("showBanner").length === 0, "banner is not requested without consent");
+    ok(!B.classes.has("fm-banner-on"), "banner space is never reserved without consent");
+    ok(B.logs.some((l) => l.level === "warn" && /\[FMAdMob\]/.test(l.msg) && /consent not granted/.test(l.msg)),
+       "the refusal is logged under [FMAdMob] for adb logcat");
+  }
+
+  /* --- P4: consent form lifecycle ---------------------------------------- */
+  {
+    /* Do NOT prompt for the form again if the player declines it */
+    let formCalls = 0;
+    const B = loadBridge({
+      requestConsentInfo: () => Promise.resolve({ status: "REQUIRED", canRequestAds: false, isConsentFormAvailable: true }),
+      showConsentForm: () => { formCalls++; return Promise.resolve({ status: "REQUIRED", canRequestAds: false }); },
+    });
+    let e1 = null, e2 = null;
+    B.AdMob.prepareRewardVideoAd().catch((e) => { e1 = e; });
+    await flush();
+    ok(formCalls === 1, "UMP consent form is shown when required");
+    ok(!!e1, "declining the form rejects the ad");
+    B.AdMob.prepareRewardVideoAd().catch((e) => { e2 = e; });
+    await flush();
+    ok(formCalls === 1, "a declined consent form is not re-opened on the next tap");
+    ok(!!e2, "still rejected after the decline");
+  }
+  {
+    /* Accepting the form opens the gate and the consent latches */
+    let formCalls = 0;
+    const B = loadBridge({
+      requestConsentInfo: () => Promise.resolve({ status: "REQUIRED", canRequestAds: false, isConsentFormAvailable: true }),
+      showConsentForm: () => { formCalls++; return Promise.resolve({ status: "OBTAINED", canRequestAds: true }); },
+    });
+    await B.AdMob.prepareRewardVideoAd();
+    ok(formCalls === 1 && B.named("prepareRewardVideoAd").length === 1,
+       "accepting the consent form proceeds to the ad");
+    await B.AdMob.prepareRewardVideoAd();
+    ok(B.named("requestConsentInfo").length === 1 && formCalls === 1,
+       "granted consent is latched (no repeated UMP calls)");
+  }
+  {
+    /* Form failed to load (not a decline) -> the next tap may retry */
+    let formCalls = 0;
+    const B = loadBridge({
+      requestConsentInfo: () => Promise.resolve({ canRequestAds: false, isConsentFormAvailable: true }),
+      showConsentForm: () => (++formCalls === 1 ? Promise.reject(new Error("form load error"))
+                                                : Promise.resolve({ canRequestAds: true })),
+    });
+    let e1 = null;
+    B.AdMob.prepareRewardVideoAd().catch((e) => { e1 = e; });
+    await flush();
+    ok(!!e1, "a failed consent form fails closed for that attempt");
+    await B.AdMob.prepareRewardVideoAd();
+    ok(formCalls === 2 && B.named("prepareRewardVideoAd").length === 1,
+       "a consent form that failed to load is retried on the next tap");
+  }
+  {
+    /* Transient UMP/network error: fail closed now, retry next tap */
+    let n = 0;
+    const B = loadBridge({
+      requestConsentInfo: () => (++n === 1 ? Promise.reject(new Error("network down"))
+        : Promise.resolve({ status: "NOT_REQUIRED", canRequestAds: true })),
+    });
+    let e1 = null;
+    B.AdMob.prepareRewardVideoAd().catch((e) => { e1 = e; });
+    await flush();
+    ok(!!e1 && B.named("prepareRewardVideoAd").length === 0, "a UMP request failure fails closed");
+    ok(B.logs.some((l) => l.level === "warn" && /consent request failed/.test(l.msg) && /network down/.test(l.msg)),
+       "the UMP error text is logged for adb logcat");
+    await B.AdMob.prepareRewardVideoAd();
+    ok(B.named("prepareRewardVideoAd").length === 1, "the next ad tap retries consent and succeeds");
+  }
+  {
+    /* Two simultaneous taps share one in-flight consent request */
+    let resolveConsent = null;
+    const B = loadBridge({
+      requestConsentInfo: () => new Promise((res) => { resolveConsent = res; }),
+    });
+    let done = 0;
+    const p1 = B.AdMob.prepareRewardVideoAd().then(() => { done++; });
+    const p2 = B.AdMob.prepareRewardVideoAd().then(() => { done++; });
+    await flush();
+    ok(B.named("requestConsentInfo").length === 1, "concurrent ad calls share one consent request");
+    resolveConsent({ status: "NOT_REQUIRED", canRequestAds: true });
+    await flush(); await p1; await p2;
+    ok(done === 2 && B.named("initialize").length === 1,
+       "both calls proceed and the SDK initializes once");
+  }
+  {
+    /* Old plugin without UMP support -> treated as consented, never breaks */
+    const B = loadBridge({ omit: ["requestConsentInfo", "showConsentForm"] });
+    await B.AdMob.prepareRewardVideoAd();
+    ok(B.named("prepareRewardVideoAd").length === 1, "plugin without UMP methods is treated as consented");
+  }
+  pass("consent gate: fails closed, form shown once, transient errors retry, in-flight deduped");
+
+  /* --- P5: rewarded ads always settle (Android promise never settles on
+         early close / failed-to-show) ----------------------------------- */
+  const rewardCase = () => {
+    const B = loadBridge();   // showRewardVideoAd stays pending like the Android plugin
+    const state = { value: null, err: null, settled: 0 };
+    const p = B.AdMob.showRewardVideoAd().then(
+      (v) => { state.value = v; state.settled++; },
+      (e) => { state.err = e; state.settled++; });
+    return { B, state, p };
+  };
+
+  {
+    /* reward event -> resolves (and pays once) */
+    const { B, state, p } = rewardCase();
+    await flush();
+    ok(B.named("showRewardVideoAd").length === 1, "showRewardVideoAd reaches the plugin");
+    ok(state.settled === 0, "no payout before the reward event arrives");
+    B.emit("onRewardedVideoAdReward", { type: "coin", amount: 1 });
+    await flush();
+    ok(state.settled === 0, "the reward waits a short beat for the plugin's own resolve");
+    B.clock.tick(150); await flush(); await p;
+    ok(state.value === true && !state.err, "onRewardedVideoAdReward resolves the bridge promise");
+    B.emit("onRewardedVideoAdDismissed", {});
+    B.clock.tick(400); await flush();
+    ok(state.value === true && !state.err && state.settled === 1,
+       "a later dismiss neither double-settles nor revokes the reward");
+  }
+  {
+    /* reward then immediate dismiss -> still resolves */
+    const { B, state, p } = rewardCase();
+    await flush();
+    B.emit("onRewardedVideoAdReward", { type: "coin", amount: 1 });
+    B.emit("onRewardedVideoAdDismissed", {});
+    B.clock.tick(150); await flush();
+    ok(state.value === true, "reward followed closely by dismiss still pays");
+    B.clock.tick(400); await flush(); await p;
+    ok(state.value === true && !state.err && state.settled === 1,
+       "the dismiss timer does not flip an earned reward");
+  }
+  {
+    /* dismissed without reward -> rejects (old bridge hung forever) */
+    const { B, state, p } = rewardCase();
+    await flush();
+    B.emit("onRewardedVideoAdDismissed", {});
+    await flush();
+    ok(state.settled === 0, "dismiss waits a beat in case the reward event is right behind");
+    B.clock.tick(249); await flush();
+    ok(state.settled === 0, "still waiting at 249ms");
+    B.clock.tick(1); await flush(); await p;
+    ok(!!state.err && /closed before reward/.test(state.err.message),
+       "closing a rewarded ad early rejects the bridge promise");
+  }
+  {
+    /* dismiss first, reward lands inside the grace beat -> pays */
+    const { B, state, p } = rewardCase();
+    await flush();
+    B.emit("onRewardedVideoAdDismissed", {});
+    B.clock.tick(100);
+    B.emit("onRewardedVideoAdReward", { type: "coin", amount: 1 });
+    B.clock.tick(150); await flush(); await p;
+    ok(state.value === true && !state.err, "a reward event inside the dismiss grace beat still pays");
+  }
+  {
+    /* failed to show -> rejects on the spot */
+    const { B, state, p } = rewardCase();
+    await flush();
+    B.emit("onRewardedVideoAdFailedToShow", { message: "ad failed to show" });
+    await flush(); await p;
+    ok(!!state.err && /failed to show/.test(state.err.message), "failed-to-show rejects the bridge promise");
+  }
+  {
+    /* plugin resolves its own promise on reward -> bridge resolves */
+    let resolveShow = null;
+    const B = loadBridge({ showRewardVideoAd: () => new Promise((res) => { resolveShow = res; }) });
+    let out = null, err = null;
+    const p = B.AdMob.showRewardVideoAd().then((v) => { out = v; }, (e) => { err = e; });
+    await flush();
+    resolveShow({ type: "coin", amount: 1 });
+    await flush();
+    ok(out === null && !err, "plugin resolve also waits the reward beat");
+    B.clock.tick(150); await flush(); await p;
+    ok(out === true && !err, "a resolving showRewardVideoAd promise pays the reward");
+  }
+  {
+    /* plugin rejects show -> bridge rejects with the native message */
+    const B = loadBridge({ showRewardVideoAd: () => Promise.reject(new Error("No Reward Video Ad can be shown")) });
+    let err = null;
+    B.AdMob.showRewardVideoAd().catch((e) => { err = e; });
+    await flush();
+    ok(!!err && /can be shown/.test(err.message), "a show rejection propagates to the game");
+  }
+  {
+    /* 10-minute safety net */
+    const { B, state, p } = rewardCase();
+    await flush();
+    B.clock.tick(599999); await flush();
+    ok(state.settled === 0, "still waiting just before the 10-minute cap");
+    B.clock.tick(1); await flush(); await p;
+    ok(!!state.err && /timed out/.test(state.err.message), "the 10-minute safety net settles a stuck ad");
+  }
+  {
+    /* a second show supersedes the pending one */
+    const B = loadBridge();
+    let err1 = null, out2 = null;
+    const p1 = B.AdMob.showRewardVideoAd().catch((e) => { err1 = e; });
+    await flush();
+    const p2 = B.AdMob.showRewardVideoAd().then((v) => { out2 = v; });
+    await flush();
+    ok(!!err1 && /superseded/.test(err1.message), "a second show settles the pending one as superseded");
+    B.emit("onRewardedVideoAdReward", { type: "coin", amount: 1 });
+    B.clock.tick(150); await flush(); await p1; await p2;
+    ok(out2 === true, "the new ad still pays normally");
+  }
+  pass("rewarded: reward event pays, early close/failed-to-show/timeout reject, never hangs");
+
+  /* --- P6: banner lifecycle ---------------------------------------------- */
+  {
+    /* request -> waiting for load (no dead gap) -> loaded reserves space */
+    const B = loadBridge();
+    await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
+    await flush();
+    const sb = B.last("showBanner");
+    ok(!!sb, "showBanner reaches the plugin");
+    const so = (sb && sb.args[0]) || {};
+    ok(so.adId === "ca-app-pub-TEST/BANNER" && so.adSize === "ADAPTIVE_BANNER" &&
+       so.position === "BOTTOM_CENTER" && so.isTesting === false,
+       "showBanner options: unit id, ADAPTIVE_BANNER, BOTTOM_CENTER, production");
+    ok(!B.classes.has("fm-banner-on"), "no 64px gap is reserved before the banner actually loads");
+    B.emit("bannerAdLoaded");
+    ok(B.classes.has("fm-banner-on"), "bannerAdLoaded reserves the bottom space");
+    ok(!!B.els["fm-banner-css"] && /fm-banner-on/.test(B.els["fm-banner-css"].textContent || ""),
+       "the banner padding style tag is injected once");
+    ok(B.dispatched.indexOf("resize") < 0, "resize waits a beat for the layout to settle");
+    B.clock.tick(250);
+    ok(B.dispatched.indexOf("resize") >= 0, "a resize event is dispatched after the banner appears");
+  }
+  {
+    /* failed load -> space removed, exactly two quiet 45s retries */
+    const B = loadBridge();
+    await B.AdMob.showBanner({});
+    await flush();
+    B.emit("bannerAdLoaded");
+    ok(B.classes.has("fm-banner-on"), "precondition: banner visible");
+    B.emit("bannerAdFailedToLoad", { message: "no fill" });
+    ok(!B.classes.has("fm-banner-on"), "a failed banner load removes the reserved space");
+    ok(B.named("showBanner").length === 1, "no immediate retry spam");
+    B.clock.tick(44999); await flush();
+    ok(B.named("showBanner").length === 1, "first retry waits the full 45s");
+    B.clock.tick(1); await flush();
+    ok(B.named("showBanner").length === 2, "first quiet retry fires at 45s");
+    B.emit("bannerAdFailedToLoad", { message: "no fill" });
+    B.clock.tick(45000); await flush();
+    ok(B.named("showBanner").length === 3, "second quiet retry fires at 90s");
+    B.emit("bannerAdFailedToLoad", { message: "no fill" });
+    B.clock.tick(180000); await flush();
+    ok(B.named("showBanner").length === 3, "retries stop after two attempts");
+  }
+  {
+    /* showBanner rejection reserves nothing and schedules a retry */
+    const B = loadBridge({ showBanner: () => Promise.reject(new Error("no activity")) });
+    await B.AdMob.showBanner({});
+    await flush();
+    ok(!B.classes.has("fm-banner-on"), "a rejected showBanner reserves no space");
+    ok(B.clock.pending() === 1, "a rejected showBanner schedules one quiet retry");
+    ok(B.logs.some((l) => l.level === "warn" && /showBanner failed/.test(l.msg) && /no activity/.test(l.msg)),
+       "showBanner failure is logged with its reason");
+  }
+  {
+    /* hideBanner clears class, cancels retry, swallows never-shown error */
+    const B = loadBridge();
+    await B.AdMob.showBanner({});
+    await flush();
+    B.emit("bannerAdLoaded");
+    B.emit("bannerAdFailedToLoad", { message: "no fill" });
+    B.clock.tick(10000);
+    await B.AdMob.hideBanner();
+    await flush();
+    ok(B.named("hideBanner").length === 1, "hideBanner reaches the plugin");
+    ok(!B.classes.has("fm-banner-on"), "hideBanner removes the reserved space");
+    B.clock.tick(120000); await flush();
+    ok(B.named("showBanner").length === 1, "hideBanner cancels the pending retry timer");
+
+    const B2 = loadBridge({ hideBanner: () => Promise.reject(new Error("never shown")) });
+    let threw = false;
+    try { await B2.AdMob.hideBanner(); } catch (e) { threw = true; }
+    ok(!threw, "a hideBanner rejection is swallowed");
+    ok(B2.logs.some((l) => l.level === "warn" && /hideBanner failed/.test(l.msg)),
+       "the swallowed hideBanner error is still logged");
+  }
+  {
+    /* bannerAdSizeChanged: only a positive height reserves space */
+    const B = loadBridge();
+    await B.AdMob.showBanner({});
+    await flush();
+    B.emit("bannerAdSizeChanged", { width: 320, height: 0 });
+    ok(!B.classes.has("fm-banner-on"), "zero-height banner size reserves nothing");
+    B.emit("bannerAdSizeChanged", { width: 320, height: 50 });
+    ok(B.classes.has("fm-banner-on"), "positive banner height reserves the space");
+  }
+  pass("banner: reserves space only when loaded, retries twice, hide cancels retry");
+
+  /* --- P7: interstitial + privacy hooks ---------------------------------- */
+  {
+    const B = loadBridge();
+    await B.AdMob.prepareInterstitial({ adId: "ca-app-pub-TEST/INTER" });
+    const pi = B.last("prepareInterstitial");
+    ok(pi && pi.args[0].adId === "ca-app-pub-TEST/INTER" && pi.args[0].isTesting === false,
+       "interstitial prepare passes the unit id with isTesting:false");
+    await B.AdMob.showInterstitial();
+    ok(B.named("showInterstitial").length === 1, "showInterstitial passes through");
+    await B.AdMob.showPrivacyOptions();
+    ok(B.named("showPrivacyOptionsForm").length === 1, "showPrivacyOptions reaches the UMP form");
+  }
+  {
+    const B = loadBridge({ prepareInterstitial: () => Promise.reject(new Error("no fill")) });
+    let err = null;
+    B.AdMob.prepareInterstitial().catch((e) => { err = e; });
+    await flush();
+    ok(!!err && /no fill/.test(err.message), "prepareInterstitial rethrows the native error");
+    ok(B.logs.some((l) => l.level === "warn" && /\[FMAdMob\]/.test(l.msg) &&
+       /prepareInterstitial failed/.test(l.msg) && /no fill/.test(l.msg)),
+       "prepareInterstitial failure is logged under [FMAdMob]");
+  }
+  {
+    const B = loadBridge({ prepareRewardVideoAd: () => Promise.reject(new Error("ERROR_CODE_NO_FILL")) });
+    let err = null;
+    B.AdMob.prepareRewardVideoAd().catch((e) => { err = e; });
+    await flush();
+    ok(!!err && /NO_FILL/.test(err.message), "prepareRewardVideoAd rethrows the native error");
+    ok(B.logs.some((l) => l.level === "warn" && /prepareRewardVideoAd failed/.test(l.msg) && /NO_FILL/.test(l.msg)),
+       "prepareRewardVideoAd failure is logged with its error code");
+  }
+  pass("interstitial + privacy options wired; prepare failures logged and rethrown");
+
+  pass("bridge: consent, rewarded and banner paths verified against the plugin source");
+});
+
 /* ================================================================== REPORT */
 (async () => {
   for (const fn of pending) await fn();

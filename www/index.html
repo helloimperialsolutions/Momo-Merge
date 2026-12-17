@@ -107,7 +107,7 @@
   /* NEXT queue: three upcoming fruits, fixed footprint so it never reflows */
   #nextWrap{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:var(--fs-tiny);font-weight:900;
     letter-spacing:1.2px;color:#fff;background:rgba(255,255,255,.16);border:3px solid rgba(255,255,255,.55);
-    border-radius:999px;padding:5px 14px 5px 16px;backdrop-filter:blur(6px)}
+    border-radius:999px;padding:5px 14px 5px 16px}
   #nextCv{width:104px;height:38px;display:block}
 
   #gameCanvas{flex:1 1 0;min-height:0;min-width:0;width:100%;display:block;touch-action:none}
@@ -197,16 +197,16 @@
   .hstat:active{transform:translateY(3px);box-shadow:0 1px 0 rgba(58,34,51,.28)}
   .hstat b{color:var(--pink);font-size:var(--fs-md)}
 
-  /* PLAY: the pulse is a box-shadow glow, not a scale. A scaled child inside a
-     flex column makes its siblings move on every frame -- that was the
-     "breathing" bottom bar. */
+  /* PLAY: static storybook shadow (no animated box-shadow glow -- repainting a
+     large shadow every frame hurt low-end phones). A scaled child inside a
+     flex column would make its siblings move every frame -- that was the
+     "breathing" bottom bar. @keyframes glowBtn stays for .achClaim. */
   .playBig{width:min(84vw,340px);padding:20px;border:0;border-radius:999px;
     font-size:28px;font-weight:900;letter-spacing:1.5px;color:#fff;
     background:linear-gradient(135deg,var(--pink) 0%,var(--tang) 100%);
     box-shadow:0 8px 0 var(--pink-d),0 18px 40px rgba(255,77,141,.5);cursor:pointer;
-    text-shadow:0 2px 0 rgba(0,0,0,.22);
-    animation:glowBtn 2.1s ease-in-out infinite;will-change:box-shadow}
-  .playBig:active{transform:translateY(4px);box-shadow:0 3px 0 var(--pink-d);animation:none}
+    text-shadow:0 2px 0 rgba(0,0,0,.22)}
+  .playBig:active{transform:translateY(4px);box-shadow:0 3px 0 var(--pink-d)}
   /* CONTINUE (restores a saved board): same shape as PLAY, green family so the
      two never read as alternate styles of one button. */
   #contBtn{background:linear-gradient(135deg,#57b46e 0%,#3f9e57 100%);
@@ -1534,6 +1534,7 @@ function layout(){
   W=cv.clientWidth; H=cv.clientHeight;
   DPR=Math.min(window.devicePixelRatio||1,2);
   cv.width=W*DPR; cv.height=H*DPR; cx.setTransform(DPR,0,0,DPR,0,0);
+  _menuStatic=false;
   /* FULL-BASKET CONTAIN: never crop petals, handles or any corner.
      A single uniform scale keeps the original photograph undistorted.
      Reserve room below for the 56px fruit evolution strip. */
@@ -1845,20 +1846,20 @@ function celebrateMelon(x,y,fusion){
 function notify(msg){ addFloat(W/2,geo.boxY+70,msg); }
 function drawEffects(){
   var now=Date.now();
-  effects.rings=effects.rings.filter(function(g){
+  if(effects.rings.length) effects.rings=effects.rings.filter(function(g){
     var p=(now-g.t)/380; if(p>1) return false;
     cx.beginPath(); cx.arc(g.x,g.y,g.r+(g.max-g.r)*p,0,Math.PI*2);
     cx.strokeStyle=g.c; cx.globalAlpha=(1-p)*0.7; cx.lineWidth=4*(1-p)+1; cx.stroke(); cx.globalAlpha=1;
     return true;
   });
-  effects.parts=effects.parts.filter(function(p){
+  if(effects.parts.length) effects.parts=effects.parts.filter(function(p){
     var age=(now-p.t)/600; if(age>1) return false;
     p.x+=p.vx; p.y+=p.vy; p.vy+=0.18;
     cx.beginPath(); cx.arc(p.x,p.y,p.r*(1-age),0,Math.PI*2);
     cx.fillStyle=p.c; cx.globalAlpha=1-age; cx.fill(); cx.globalAlpha=1;
     return true;
   });
-  effects.floats=effects.floats.filter(function(f){
+  if(effects.floats.length) effects.floats=effects.floats.filter(function(f){
     var age=(now-f.t)/900; if(age>1) return false;
     var pop=easeOutBack(Math.min(1,age/0.2)); if(pop<0.3) pop=0.3;
     if(pop>1.12) pop=1.12;   /* cap the springy overshoot for small floats */
@@ -1872,7 +1873,7 @@ function drawEffects(){
     cx.fillText(f.txt,0,0); cx.restore(); cx.globalAlpha=1;
     return true;
   });
-  effects.ghosts=effects.ghosts.filter(function(gh){
+  if(effects.ghosts.length) effects.ghosts=effects.ghosts.filter(function(gh){
     var p=(now-gh.t)/480; if(p>1) return false;
     cx.save(); cx.globalAlpha=1-p;
     cx.translate(gh.x,gh.y-p*46); cx.rotate(p*2.6);
@@ -1881,7 +1882,7 @@ function drawEffects(){
     cx.restore(); cx.globalAlpha=1;
     return true;
   });
-  effects.confetti=effects.confetti.filter(function(p){
+  if(effects.confetti.length) effects.confetti=effects.confetti.filter(function(p){
     var age=(now-p.t)/1750; if(age>1) return false;
     p.vy=Math.min(p.vy+0.045,2.3); p.x+=p.vx+Math.sin((now-p.t)/90+p.ph)*0.7;
     p.y+=p.vy; p.rot+=p.vr;
@@ -2263,20 +2264,61 @@ function drawCritters(now){
   }
 }
 
+/* Cached 64x64 soft contact-shadow sprite (radial gradient + squashed
+   ellipse baked once) so each fruit's shadow is a plain drawImage instead of
+   a per-fruit, per-frame createRadialGradient + ellipse fill. Falls back to
+   the gradient path when an offscreen 2D context is unavailable. */
+var _shCv=null,_shTried=false;
+function contactShadow(){
+  if(_shTried) return _shCv;
+  _shTried=true;
+  try{
+    var c0=document.createElement("canvas");
+    if(!c0||typeof c0.getContext!=="function") return null;
+    c0.width=64; c0.height=64;
+    var c2=c0.getContext("2d");
+    if(!c2||typeof c2.createRadialGradient!=="function") return null;
+    var g2=c2.createRadialGradient(32,32,32*0.22,32,32,32);
+    g2.addColorStop(0,"rgba(70,42,22,.42)"); g2.addColorStop(1,"rgba(70,42,22,0)");
+    c2.fillStyle=g2; c2.beginPath();
+    if(typeof c2.ellipse==="function") c2.ellipse(32,32,32,32*0.52,0,0,Math.PI*2);
+    else { c2.save(); c2.translate(32,32); c2.scale(1,0.52); c2.arc(0,0,32,0,Math.PI*2); c2.restore(); }
+    c2.fill();
+    _shCv=c0;
+  }catch(e){ _shCv=null; }
+  return _shCv;
+}
+
 function draw(){
+  var now=Date.now();
+  /* Low-end phones: the menu canvas is a static transparent layer (the painted
+     backdrop is CSS). When nothing moves -- no effects, banner, flash or
+     shake -- one clean frame is enough; skip the per-frame clear, vignette
+     fill and filter passes until something changes. layout() resets the
+     canvas bitmap and clears _menuStatic so a resize repaints. */
+  if(state==="menu"&&!shake&&!(flashT&&now-flashT<140)&&
+     !effects.rings.length&&!effects.parts.length&&!effects.floats.length&&
+     !effects.ghosts.length&&!effects.confetti.length&&!effects.banner){
+    if(_menuStatic) return;
+    _menuStatic=true;
+  } else {
+    _menuStatic=false;
+  }
   cx.clearRect(0,0,W,H);
   cx.save();
   if(shake>0){ cx.translate((Math.random()-0.5)*shake,(Math.random()-0.5)*shake); shake*=0.86; if(shake<0.4)shake=0; }
-  var now=Date.now(), g=geo;
+  var g=geo;
   /* Global play background now lives in #playBg so it fills the whole app
      (header + toolbar + gameplay) on desktop and mobile. Keep canvas mostly
      transparent so the artwork shows edge-to-edge. */
   cx.save();
-  var vign=cx.createLinearGradient(0,0,0,H);
-  vign.addColorStop(0,"rgba(70,44,18,.04)");
-  vign.addColorStop(.48,"rgba(0,0,0,0)");
-  vign.addColorStop(1,"rgba(70,44,18,.08)");
-  cx.fillStyle=vign; cx.fillRect(0,0,W,H);
+  if(_topVigH!==H||!_topVig){
+    _topVigH=H; _topVig=cx.createLinearGradient(0,0,0,H);
+    _topVig.addColorStop(0,"rgba(70,44,18,.04)");
+    _topVig.addColorStop(.48,"rgba(0,0,0,0)");
+    _topVig.addColorStop(1,"rgba(70,44,18,.08)");
+  }
+  cx.fillStyle=_topVig; cx.fillRect(0,0,W,H);
   cx.restore();
   if(flashT && now-flashT<140){ cx.fillStyle="rgba(255,240,200,"+(0.5-(now-flashT)/280)+")"; cx.fillRect(0,0,W,H); }
   if(state==="menu"){ drawMenu(); cx.restore(); return; }
@@ -2322,9 +2364,11 @@ function draw(){
     cx.globalAlpha=1;
   }
   // soft contact shadows first, so sprites render on top (Phase 3 depth pass)
+  var shCv=contactShadow();
   fruits.forEach(function(b){
     if(b.plugin.sp===1) return;
     var shx=b.position.x, shy=b.position.y+b.circleRadius*0.9, sr=b.circleRadius*0.95;
+    if(shCv){ cx.drawImage(shCv,shx-sr,shy-sr,sr*2,sr*2); return; }
     var sg=cx.createRadialGradient(shx,shy,sr*0.22,shx,shy,sr);
     sg.addColorStop(0,"rgba(70,42,22,.42)"); sg.addColorStop(1,"rgba(70,42,22,0)");
     cx.fillStyle=sg; cx.beginPath(); cx.ellipse(shx,shy,sr,sr*0.52,0,0,Math.PI*2); cx.fill();
@@ -2397,7 +2441,7 @@ function draw(){
   }
   cx.fillStyle=_vigG; cx.fillRect(0,0,W,H);
 }
-var _vigW=-1,_vigG=null;
+var _vigW=-1,_vigG=null,_topVigH=-1,_topVig=null,_menuStatic=false;
 function drawPills(){
   if(state!=="play") return;
   var y=geo.boxY+16;
@@ -2990,7 +3034,8 @@ function initBanner(){
     if(detectHost()!=="admob") return;
     if(!window.AdMob||typeof window.AdMob.showBanner!=="function") return;
     bannerShown=true;
-    window.AdMob.showBanner({adId:window.FM_ADMOB_BANNER||""});
+    var _bannerP=window.AdMob.showBanner({adId:window.FM_ADMOB_BANNER||""});
+    if(_bannerP&&typeof _bannerP.catch==="function") _bannerP.catch(function(){});
   }catch(e){}
 }
 

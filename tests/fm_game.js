@@ -399,7 +399,7 @@ function makeWalls(){
 function layout(){
   var oldW=geo.boxW, oldH=geo.boxH;
   W=cv.clientWidth; H=cv.clientHeight;
-  DPR=Math.min(window.devicePixelRatio||1,2);
+  DPR=Math.min(window.devicePixelRatio||1,1.5);
   cv.width=W*DPR; cv.height=H*DPR; cx.setTransform(DPR,0,0,DPR,0,0);
   _menuStatic=false;
   /* FULL-BASKET CONTAIN: never crop petals, handles or any corner.
@@ -1753,13 +1753,31 @@ function adResume(){
 var adMuted=false;
 function adMute(on){ adMuted=on; }
 
+function resetAdOv(){
+  try{
+    var ov=document.getElementById("adOv"); if(ov) ov.classList.add("hide");
+    var cnt=document.getElementById("adCount"); if(cnt) cnt.style.display="";
+    var ti=document.getElementById("adTitle"); if(ti) ti.textContent="Reward Ad";
+    var su=document.getElementById("adSub"); if(su) su.textContent="Watch the ad to unlock this feature.";
+  }catch(e){}
+}
+function adLoading(on){
+  try{
+    var ov=document.getElementById("adOv"); if(!ov) return;
+    if(!on){ resetAdOv(); return; }
+    var ti=document.getElementById("adTitle"); if(ti) ti.textContent="Loading ad…";
+    var cnt=document.getElementById("adCount"); if(cnt) cnt.style.display="none";
+    var su=document.getElementById("adSub"); if(su) su.textContent="Please wait…";
+    ov.classList.remove("hide");
+  }catch(e){}
+}
 function rewardFailed(){
-  document.getElementById("adOv").classList.add("hide");
+  adMute(false); resetAdOv();
   adResume();
   notify(T("adFail"));
 }
 function rewardGranted(cb){
-  document.getElementById("adOv").classList.add("hide");
+  adMute(false); resetAdOv();
   adResume(); sfxCoin(); buzz(20); cb();
 }
 
@@ -1809,13 +1827,28 @@ function adGameDistribution(cb){
   }catch(e){ settle(false); }
 }
 
+var adBusy=false;
+function preloadReward(){
+  try{
+    if(adsSkipped()||detectHost()!=="admob") return;
+    if(!window.AdMob||typeof window.AdMob.preloadRewardVideoAd!=="function") return;
+    if(!(window.FM_ADMOB_REWARDED||"")) return;
+    var p=window.AdMob.preloadRewardVideoAd({adId:window.FM_ADMOB_REWARDED});
+    if(p&&typeof p.catch==="function") p.catch(function(){});
+  }catch(e){}
+}
 function adAdMob(cb){
   var id=window.FM_ADMOB_REWARDED||"";
   if(!id){ rewardFailed(); return; }
-  window.AdMob.prepareRewardVideoAd({adId:id})
-    .then(function(){ return window.AdMob.showRewardVideoAd(); })
-    .then(function(){ rewardGranted(cb); })
-    .catch(function(){ rewardFailed(); });
+  if(adBusy) return;
+  adBusy=true;
+  adPause(); adMute(true); adLoading(true);
+  try{
+    window.AdMob.prepareRewardVideoAd({adId:id})
+      .then(function(){ return window.AdMob.showRewardVideoAd(); })
+      .then(function(){ adBusy=false; rewardGranted(cb); setTimeout(preloadReward,1500); })
+      .catch(function(){ adBusy=false; rewardFailed(); setTimeout(preloadReward,1500); });
+  }catch(e){ adBusy=false; rewardFailed(); }
 }
 
 /* Browser / desktop fallback: the demo countdown. Also what a portal shows
@@ -1904,6 +1937,10 @@ function initBanner(){
     var _bannerP=window.AdMob.showBanner({adId:window.FM_ADMOB_BANNER||""});
     if(_bannerP&&typeof _bannerP.catch==="function") _bannerP.catch(function(){});
   }catch(e){}
+}
+function bootAds(){
+  initBanner();
+  preloadReward();
 }
 
 function requestReward(cb){
@@ -3491,7 +3528,7 @@ document.body.classList.add("inmenu");
 econInit();
 initOAuthRedirect();
 rollPeriod();
-wireEcon(); initBanner();
+wireEcon(); bootAds();
 
 /* Preloader gate: the bunny screen stays until the game has REALLY
    loaded -- every fruit sprite settled (in, or failed with fallback)

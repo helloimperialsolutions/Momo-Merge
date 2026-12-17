@@ -349,7 +349,33 @@
       });
     }
 
+    /* Preloaded rewarded ad: loaded in the background (after consent+init) so
+       a tap can call show immediately instead of waiting 2-3s on a network
+       fetch. prepareRewardVideoAd consumes this cached prepare once; after
+       an ad finishes the game asks for the next preload.                    */
+    var rewardPreload = null;
+
+    function preloadRewardVideoAd(o) {
+      var id = (o && o.adId) || window.FM_ADMOB_REWARDED;
+      if (!id) return Promise.reject(new Error("admob: missing rewarded ad id"));
+      if (rewardPreload && rewardPreload.id === id) return rewardPreload.promise;
+      var entry = { id: id };
+      entry.promise = gate(function () {
+        return P.prepareRewardVideoAd({ adId: id, isTesting: false });
+      }).then(function () {
+        diag("log", "rewarded ad preloaded");
+        return true;
+      }).catch(function (e) {
+        if (rewardPreload === entry) rewardPreload = null;
+        diag("warn", "rewarded preload failed:", errText(e));
+        throw e;
+      });
+      rewardPreload = entry;
+      return entry.promise;
+    }
+
     window.AdMob = {
+      preloadRewardVideoAd: preloadRewardVideoAd,
       /* --- full-screen ad between games (game over) --- */
       prepareInterstitial: function (o) {
         var id = (o && o.adId) || window.FM_ADMOB_INTERSTITIAL;
@@ -397,6 +423,12 @@
       },
       prepareRewardVideoAd: function (o) {
         var id = (o && o.adId) || window.FM_ADMOB_REWARDED;
+        if (rewardPreload && rewardPreload.id === id) {
+          var entry = rewardPreload;
+          rewardPreload = null;
+          diag("log", "rewarded ad: using preloaded ad");
+          return entry.promise;
+        }
         return gate(function () {
           return P.prepareRewardVideoAd({ adId: id, isTesting: false });
         }).catch(function (e) {

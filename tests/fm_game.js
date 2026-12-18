@@ -1403,6 +1403,7 @@ function newRound(){
   document.body.classList.remove("inmenu");
   cur=pickObj(); nxt=pickObj(); q2=pickObj(); q3=pickObj();
   canDrop=true; state="play";
+  syncBanner();
   lastIdleBuddy=Date.now(); lastCheerMilestone=0;
   reactCritters("start","Let's play!","🧺",1400);
   updateHud(); updatePowerUI(); drawNext();
@@ -1514,6 +1515,7 @@ function continueGame(){
   document.body.classList.remove("inmenu");
   canDrop=true; overLineSince=0; overGraceUntil=Date.now()+1000;
   state="play";
+  syncBanner();
   lastIdleBuddy=Date.now(); lastCheerMilestone=0;
   updateHud(); updatePowerUI(); drawNext(); refreshStartChips();
   requestWake();
@@ -1553,7 +1555,7 @@ function checkGameOver(){
   } else overLineSince=0;
 }
 function startFinale(){
-  state="finale"; held=null; updatePowerUI();
+  state="finale"; held=null; syncBanner(); updatePowerUI();
   reactCritters("warning","Oopsie!","🥺",1600);
   sfxOver();
   finaleQueue=fruits.slice().sort(function(a,b){ return a.position.y-b.position.y; });
@@ -1564,7 +1566,7 @@ function finishGame(){
   portalGameplayStop();
   /* The round just ended: its saved board (if any) has no future. */
   clearSnapshot();
-  state="over"; buzz([80,50,80]); updatePowerUI();
+  state="over"; buzz([80,50,80]); syncBanner(); updatePowerUI();
   rollPeriod();
   if(!store.dailyBest||store.dailyBest.d!==dayKey()||score>store.dailyBest.s){ store.dailyBest={d:dayKey(),s:score}; }
   store.games++;
@@ -1604,7 +1606,7 @@ function doContinue(){
     addParts(b.position.x,b.position.y,"#f2b53c",6);
     removeFruit(b);
   });
-  overLineSince=0; overGraceUntil=Date.now()+1000; state="play"; canDrop=true; updatePowerUI();
+  overLineSince=0; overGraceUntil=Date.now()+1000; state="play"; canDrop=true; syncBanner(); updatePowerUI();
   document.getElementById("overOv").classList.add("hide");
   buzz(30);
 }
@@ -1927,17 +1929,32 @@ function interstitialDemo(done){
     } else cnt.textContent=n;
   },800);
 }
-function initBanner(){
+/* Banner visibility follows the game screen: hidden during the active round
+   (play / finale) and shown on the menu and the game-over result card. The
+   bridge reserves the native 64px strip independently of visibility, so this
+   never changes the canvas box or triggers a mid-game layout/resize. */
+var bannerActive=false;
+function syncBanner(){
   if(adsSkipped()) return;
-  if(bannerShown) return;
   try{
     if(detectHost()!=="admob") return;
-    if(!window.AdMob||typeof window.AdMob.showBanner!=="function") return;
-    bannerShown=true;
+    if(!window.AdMob) return;
+    if(!(state==="menu"||state==="over")){
+      if(!bannerActive) return;
+      bannerActive=false;
+      if(typeof window.AdMob.hideBanner!=="function") return;
+      var _hideP=window.AdMob.hideBanner();
+      if(_hideP&&typeof _hideP.catch==="function") _hideP.catch(function(){});
+      return;
+    }
+    if(bannerActive) return;
+    if(typeof window.AdMob.showBanner!=="function") return;
+    bannerActive=true; bannerShown=true;
     var _bannerP=window.AdMob.showBanner({adId:window.FM_ADMOB_BANNER||""});
     if(_bannerP&&typeof _bannerP.catch==="function") _bannerP.catch(function(){});
   }catch(e){}
 }
+function initBanner(){ syncBanner(); }
 function bootAds(){
   initBanner();
   preloadReward();
@@ -2423,6 +2440,7 @@ function goHome(){
      board after the player quit out of the death animation. */
   if(state==="finale"){ clearSnapshot(); }
   state="menu"; held=null; frozenUntil=0; volOpen=false; pausedByVol=false; adPrevState=null;
+  syncBanner();
   document.body.classList.add("inmenu");
   mergeQueue=[]; rainQueue=[];
   document.getElementById("pauseOv").classList.add("hide");

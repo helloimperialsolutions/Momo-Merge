@@ -59,6 +59,11 @@
     window.FM_ADMOB_BANNER =
       window.FM_ADMOB_BANNER || "ca-app-pub-5002697332409715/4472074881";
 
+    /* Native builds reserve the banner strip once, up front. The padding class
+       is deliberately independent of whether the banner is loaded/hidden so
+       the game canvas box can never change mid-round (see banner lifecycle). */
+    reserveBannerSpace();
+
     var TAG = "[FMAdMob]";
     function diag(level) {
       try {
@@ -267,38 +272,34 @@
     }
 
     /* --- banner lifecycle --------------------------------------------------
-       showBanner() resolves when the native AdView is created, BEFORE the ad
-       actually loads. Reserving 64px straight away left a dead gap whenever
-       the banner failed to fill. Now the padding class is applied on
-       bannerAdLoaded / a positive bannerAdSizeChanged and removed on failure
-       or hide; a failed load gets two quiet retries (45s apart).            */
+       NATIVE LAYOUT INVARIANT (vc12/1.5.4): the 64px bottom strip is
+       reserved once when this bridge activates and NEVER toggled by banner
+       visibility. Previously bannerAdLoaded/failure/hide added/removed
+       body.fm-banner-on and re-dispatched a window resize, so every show/hide
+       (or a banner load landing mid-round) changed #gameCanvas' CSS box and
+       forced a full layout()/physics remap. The game now hides the banner
+       during active gameplay and shows it on menu / game-over screens; the
+       padding stays constant in native builds (non-native / ads-skipped hosts
+       never reach this code). A failed load still gets two quiet retries
+       (45s apart).                                                          */
     var bannerRequested = false;
     var bannerId = "";
-    var bannerVisible = false;
+    var bannerCreated = false;
+    var bannerHidden = false;
     var bannerRetryTimer = null;
     var bannerRetryCount = 0;
 
-    function setBannerClass(on) {
+    function reserveBannerSpace() {
       try {
-        if (on) {
-          if (!document.getElementById("fm-banner-css")) {
-            var stEl = document.createElement("style");
-            stEl.id = "fm-banner-css";
-            stEl.textContent = "body.fm-banner-on #app{padding-bottom:64px}" +
-                               "body.fm-banner-on .ov.home{padding-bottom:64px}";
-            document.head.appendChild(stEl);
-          }
-          document.body.classList.add("fm-banner-on");
-        } else {
-          document.body.classList.remove("fm-banner-on");
+        if (!document.getElementById("fm-banner-css")) {
+          var stEl = document.createElement("style");
+          stEl.id = "fm-banner-css";
+          stEl.textContent = "body.fm-banner-on #app{padding-bottom:64px}" +
+                             "body.fm-banner-on .ov.home{padding-bottom:64px}";
+          document.head.appendChild(stEl);
         }
+        if (document.body) document.body.classList.add("fm-banner-on");
       } catch (e) {}
-      if (bannerVisible !== on) {
-        bannerVisible = on;
-        setTimeout(function () {
-          try { window.dispatchEvent(new Event("resize")); } catch (e) {}
-        }, 250);
-      }
     }
 
     function scheduleBannerRetry() {
@@ -314,18 +315,48 @@
 
     function requestBanner(id) {
       bannerId = id || window.FM_ADMOB_BANNER || "";
+      var opts = {
+        adId: bannerId,
+        adSize: "ADAPTIVE_BANNER",
+        position: "BOTTOM_CENTER",
+        isTesting: false
+      };
       return ensureInit().then(function () {
-        return P.showBanner({
-          adId: bannerId,
-          adSize: "ADAPTIVE_BANNER",
-          position: "BOTTOM_CENTER",
-          isTesting: false
-        });
+        /* Hidden while consent/init was still in flight: do not create it. */
+        if (!bannerRequested) return;
+        /* hideBanner() pauses and GONEs the existing AdView. The plugin's
+           showBanner() only calls updateExistingAdView()->loadAd() when the
+           view already exists (it never makes it VISIBLE again), so a hidden
+           view must be resumed first. Older plugins without resumeBanner fall
+           back to destroy + recreate. */
+        if (bannerCreated && bannerHidden) {
+          if (typeof P.resumeBanner === "function") {
+            return Promise.resolve(P.resumeBanner()).then(function () {
+              bannerHidden = false;
+              return P.showBanner(opts);
+            });
+          }
+          if (typeof P.removeBanner === "function") {
+            return Promise.resolve(P.removeBanner()).then(function () {
+              bannerCreated = false;
+              return P.showBanner(opts);
+            });
+          }
+        }
+        return P.showBanner(opts);
       }).then(function () {
+        bannerCreated = true;
+        if (!bannerRequested) {
+          /* hideBanner raced the view creation: hide it right away. */
+          bannerHidden = true;
+          return Promise.resolve(P.hideBanner()).catch(function (e) {
+            diag("warn", "hideBanner failed:", errText(e));
+          });
+        }
+        bannerHidden = false;
         diag("log", "banner view created (waiting for load)");
       }).catch(function (e) {
         diag("warn", "showBanner failed:", errText(e));
-        setBannerClass(false);
         scheduleBannerRetry();
       });
     }
@@ -334,17 +365,18 @@
       on("bannerAdLoaded", function () {
         diag("log", "banner loaded");
         bannerRetryCount = 0;
-        setBannerClass(true);
       });
       on("bannerAdSizeChanged", function (size) {
         if (size && size.height > 0) {
           bannerRetryCount = 0;
-          setBannerClass(true);
         }
       });
       on("bannerAdFailedToLoad", function (err) {
         diag("warn", "banner failed to load:", err && err.message ? err.message : "");
-        setBannerClass(false);
+        /* The plugin destroys the AdView on a failed load, so the next
+           showBanner must create a fresh view, not resume a dead one. */
+        bannerCreated = false;
+        bannerHidden = false;
         scheduleBannerRetry();
       });
     }
@@ -389,8 +421,8 @@
       showInterstitial: function () {
         return ensureInit().then(function () { return P.showInterstitial(); });
       },
-      /* --- persistent bottom banner: reserve WebView space only once the
-             banner is really visible, then reload layout --- */
+      /* --- persistent bottom banner: the 64px strip is permanently reserved
+             on native builds; show/hide only toggles the native AdView --- */
       showBanner: function (o) {
         bannerRequested = true;
         bannerRetryCount = 0;
@@ -400,18 +432,24 @@
         }
         var id = (o && o.adId) || window.FM_ADMOB_BANNER;
         return ensureConsent().then(function (ok) {
-          if (!ok) return;
+          if (!ok || !bannerRequested) return;
           return requestBanner(id);
         });
       },
       hideBanner: function () {
         bannerRequested = false;
+        bannerHidden = true;
         if (bannerRetryTimer) {
           try { clearTimeout(bannerRetryTimer); } catch (e) {}
           bannerRetryTimer = null;
         }
-        setBannerClass(false);
+        /* No native view yet (e.g. hidden while UMP consent is still in
+           flight): nothing to pause, and calling ensureInit here would
+           initialize the SDK before consent resolves. The pending showBanner
+           sees bannerRequested=false and stays quiet. */
+        if (!bannerCreated) return Promise.resolve();
         return ensureInit().then(function () { return P.hideBanner(); })
+          .then(function () { diag("log", "banner hidden"); })
           .catch(function (e) { diag("warn", "hideBanner failed:", errText(e)); });
       },
       /* future-proof hook: a "Privacy options" entry point (AdMob

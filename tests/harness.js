@@ -1042,10 +1042,11 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     pass("AdMob: fails clean without an id, grants with one");
 
     // interstitial + banner on the native path
-    let prepInt = null, shownInt = 0, bannerReq = null;
+    let prepInt = null, shownInt = 0, bannerReq = null, bannerShows = 0, bannerHides = 0;
     sandbox.window.AdMob.prepareInterstitial = (o) => { prepInt = o; return Promise.resolve(); };
     sandbox.window.AdMob.showInterstitial = () => { shownInt++; return Promise.resolve(); };
-    sandbox.window.AdMob.showBanner = (o) => { bannerReq = o; return Promise.resolve(); };
+    sandbox.window.AdMob.showBanner = (o) => { bannerReq = o; bannerShows++; return Promise.resolve(); };
+    sandbox.window.AdMob.hideBanner = () => { bannerHides++; return Promise.resolve(); };
     sandbox.window.FM_ADMOB_INTERSTITIAL = "ca-app-pub-TEST/INTER";
     sandbox.window.FM_ADMOB_BANNER = "ca-app-pub-TEST/BANNER";
     let intDone = false;
@@ -1053,9 +1054,30 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     await flush(); await flush(); pump(2);
     ok(prepInt && prepInt.adId === "ca-app-pub-TEST/INTER", "the interstitial unit id is passed through");
     ok(shownInt === 1 && intDone, "the AdMob interstitial shows and completes");
-    FM.initBanner();
-    ok(bannerReq && bannerReq.adId === "ca-app-pub-TEST/BANNER", "the bottom banner is requested with its unit id");
+    // active gameplay: initBanner (also called by requestReward) must NOT show it
+    FM.initBanner(); await flush(); pump(2);
+    ok(bannerShows === 0, "the banner is not shown during active gameplay");
+    // menu: returning home shows it with its unit id, latch prevents duplicates
+    toMenu(); pump(4); await flush();
+    ok(bannerReq && bannerReq.adId === "ca-app-pub-TEST/BANNER",
+       "the bottom banner is requested with its unit id on the menu");
     ok(FM.ads().banner === true, "the banner state is tracked");
+    ok(bannerShows === 1, "returning to the menu shows the banner once");
+    FM.initBanner(); await flush(); pump(2);
+    ok(bannerShows === 1, "the initBanner latch does not double-request an active banner");
+    // PLAY hides it; initBanner mid-game cannot bring it back
+    click("playBtn"); pump(6); await flush();
+    ok(bannerHides === 1, "PLAY hides the banner during gameplay");
+    FM.initBanner(); await flush(); pump(2);
+    ok(bannerShows === 1 && bannerHides === 1, "initBanner/requestReward cannot resurface the banner mid-game");
+    // game over result screen shows it again (popExit: finale -> finishGame -> goHome)
+    click("homeBtn2"); pump(6); await flush();
+    ok(FM.state() === "menu" && bannerShows === 2, "returning home shows the banner again");
+    click("playBtn"); pump(6); await flush();
+    ok(bannerHides === 2, "a new round hides the banner again");
+    FM.popExit(); pump(90); await flush();
+    ok(FM.state() === "menu" && bannerShows === 3 && bannerHides === 2,
+       "game-over shows the banner once; the immediate goHome does not re-request it");
 
     /* ------------------------------------------ wake lock, replay + in flight */
     toMenu();
@@ -2771,6 +2793,8 @@ pending.push(async () => {
       showInterstitial: () => Promise.resolve(),
       showBanner: () => Promise.resolve(),
       hideBanner: () => Promise.resolve(),
+      resumeBanner: () => Promise.resolve(),
+      removeBanner: () => Promise.resolve(),
       showPrivacyOptionsForm: () => Promise.resolve(),
     };
     for (const k of Object.keys(cfg)) {
@@ -2830,6 +2854,15 @@ pending.push(async () => {
     ok(!!real.AdMob && ["prepareRewardVideoAd", "showRewardVideoAd", "prepareInterstitial",
        "showInterstitial", "showBanner", "hideBanner"].every((m) => typeof real.AdMob[m] === "function"),
        "window.AdMob exposes the full game-facing interface");
+    ok(real.classes.has("fm-banner-on") && !!real.els["fm-banner-css"] &&
+       /padding-bottom:64px/.test(real.els["fm-banner-css"].textContent || ""),
+       "native bridge reserves the 64px bottom strip once at activation");
+    ok(!web.classes.has("fm-banner-on") && !web.els["fm-banner-css"],
+       "web builds never reserve banner space");
+    ok(!skip.classes.has("fm-banner-on") && !skip.els["fm-banner-css"],
+       "ads-skipped builds never reserve banner space");
+    ok(!none.classes.has("fm-banner-on") && !old.classes.has("fm-banner-on"),
+       "missing/incompatible plugin never reserves banner space");
   }
   pass("guards: bridge only wakes on a native shell with the AdMob plugin");
 
@@ -2885,7 +2918,7 @@ pending.push(async () => {
     await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
     await flush();
     ok(B.named("showBanner").length === 0, "banner is not requested without consent");
-    ok(!B.classes.has("fm-banner-on"), "banner space is never reserved without consent");
+    ok(B.classes.has("fm-banner-on"), "the constant bottom strip stays reserved even without consent");
     ok(B.logs.some((l) => l.level === "warn" && /\[FMAdMob\]/.test(l.msg) && /consent not granted/.test(l.msg)),
        "the refusal is logged under [FMAdMob] for adb logcat");
   }
@@ -3094,9 +3127,13 @@ pending.push(async () => {
   pass("rewarded: reward event pays, early close/failed-to-show/timeout reject, never hangs");
 
   /* --- P6: banner lifecycle ---------------------------------------------- */
+  /* vc12/1.5.4: the 64px strip is constant on native builds (installed at
+     bridge activation) and banner show/hide/load never toggles the body class
+     or dispatches a resize, so #gameCanvas never reflows mid-round. */
   {
-    /* request -> waiting for load (no dead gap) -> loaded reserves space */
+    /* request -> plugin gets options; strip already reserved and stays put */
     const B = loadBridge();
+    ok(B.classes.has("fm-banner-on"), "native bridge reserves the 64px strip at activation");
     await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
     await flush();
     const sb = B.last("showBanner");
@@ -3105,24 +3142,22 @@ pending.push(async () => {
     ok(so.adId === "ca-app-pub-TEST/BANNER" && so.adSize === "ADAPTIVE_BANNER" &&
        so.position === "BOTTOM_CENTER" && so.isTesting === false,
        "showBanner options: unit id, ADAPTIVE_BANNER, BOTTOM_CENTER, production");
-    ok(!B.classes.has("fm-banner-on"), "no 64px gap is reserved before the banner actually loads");
-    B.emit("bannerAdLoaded");
-    ok(B.classes.has("fm-banner-on"), "bannerAdLoaded reserves the bottom space");
+    ok(B.named("resumeBanner").length === 0, "the first showBanner creates the view without resumeBanner");
     ok(!!B.els["fm-banner-css"] && /fm-banner-on/.test(B.els["fm-banner-css"].textContent || ""),
-       "the banner padding style tag is injected once");
-    ok(B.dispatched.indexOf("resize") < 0, "resize waits a beat for the layout to settle");
-    B.clock.tick(250);
-    ok(B.dispatched.indexOf("resize") >= 0, "a resize event is dispatched after the banner appears");
+       "the banner padding style tag is injected once at load");
+    B.emit("bannerAdLoaded");
+    ok(B.classes.has("fm-banner-on"), "bannerAdLoaded leaves the constant reserved strip in place");
+    B.clock.tick(1000);
+    ok(B.dispatched.indexOf("resize") < 0, "loading the banner dispatches no window resize");
   }
   {
-    /* failed load -> space removed, exactly two quiet 45s retries */
+    /* failed load -> padding stays constant, exactly two quiet 45s retries */
     const B = loadBridge();
     await B.AdMob.showBanner({});
     await flush();
     B.emit("bannerAdLoaded");
-    ok(B.classes.has("fm-banner-on"), "precondition: banner visible");
     B.emit("bannerAdFailedToLoad", { message: "no fill" });
-    ok(!B.classes.has("fm-banner-on"), "a failed banner load removes the reserved space");
+    ok(B.classes.has("fm-banner-on"), "a failed banner load leaves the reserved strip untouched");
     ok(B.named("showBanner").length === 1, "no immediate retry spam");
     B.clock.tick(44999); await flush();
     ok(B.named("showBanner").length === 1, "first retry waits the full 45s");
@@ -3136,48 +3171,97 @@ pending.push(async () => {
     ok(B.named("showBanner").length === 3, "retries stop after two attempts");
   }
   {
-    /* showBanner rejection reserves nothing and schedules a retry */
+    /* showBanner rejection keeps constant padding and schedules a retry */
     const B = loadBridge({ showBanner: () => Promise.reject(new Error("no activity")) });
     await B.AdMob.showBanner({});
     await flush();
-    ok(!B.classes.has("fm-banner-on"), "a rejected showBanner reserves no space");
+    ok(B.classes.has("fm-banner-on"), "a rejected showBanner keeps the constant reserved strip");
     ok(B.clock.pending() === 1, "a rejected showBanner schedules one quiet retry");
     ok(B.logs.some((l) => l.level === "warn" && /showBanner failed/.test(l.msg) && /no activity/.test(l.msg)),
        "showBanner failure is logged with its reason");
   }
   {
-    /* hideBanner clears class, cancels retry, swallows never-shown error */
+    /* hideBanner keeps padding constant and dispatches no resize */
     const B = loadBridge();
     await B.AdMob.showBanner({});
     await flush();
     B.emit("bannerAdLoaded");
-    B.emit("bannerAdFailedToLoad", { message: "no fill" });
-    B.clock.tick(10000);
     await B.AdMob.hideBanner();
     await flush();
     ok(B.named("hideBanner").length === 1, "hideBanner reaches the plugin");
-    ok(!B.classes.has("fm-banner-on"), "hideBanner removes the reserved space");
-    B.clock.tick(120000); await flush();
-    ok(B.named("showBanner").length === 1, "hideBanner cancels the pending retry timer");
+    ok(B.classes.has("fm-banner-on"), "hideBanner keeps the constant reserved strip");
+    ok(B.dispatched.indexOf("resize") < 0, "hideBanner dispatches no resize (box never changes)");
+
+    /* failed load schedules retries; hide cancels the pending retry */
+    const Bc = loadBridge();
+    await Bc.AdMob.showBanner({});
+    await flush();
+    Bc.emit("bannerAdFailedToLoad", { message: "no fill" });
+    await Bc.AdMob.hideBanner();
+    await flush();
+    ok(Bc.named("hideBanner").length === 0, "a destroyed (failed) banner needs no native hide");
+    Bc.clock.tick(120000); await flush();
+    ok(Bc.named("showBanner").length === 1, "hideBanner cancels the pending retry timer");
 
     const B2 = loadBridge({ hideBanner: () => Promise.reject(new Error("never shown")) });
+    await B2.AdMob.showBanner({});
+    await flush();
     let threw = false;
     try { await B2.AdMob.hideBanner(); } catch (e) { threw = true; }
     ok(!threw, "a hideBanner rejection is swallowed");
     ok(B2.logs.some((l) => l.level === "warn" && /hideBanner failed/.test(l.msg)),
        "the swallowed hideBanner error is still logged");
+    const B3 = loadBridge();
+    await B3.AdMob.hideBanner();
+    await flush();
+    ok(B3.named("hideBanner").length === 0 && B3.named("initialize").length === 0,
+       "hiding a banner that was never created skips the SDK entirely");
   }
   {
-    /* bannerAdSizeChanged: only a positive height reserves space */
+    /* hide -> show resumes the paused native view before reloading its ad */
+    const B = loadBridge();
+    await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
+    await flush();
+    await B.AdMob.hideBanner();
+    await flush();
+    await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
+    await flush();
+    const names = B.names();
+    const ri = names.indexOf("resumeBanner");
+    const hidesAt = names.lastIndexOf("hideBanner");
+    const showsAt = names.lastIndexOf("showBanner");
+    ok(ri > hidesAt && ri < showsAt,
+       `a hidden banner is resumed before showBanner reloads (${names.join(" -> ")})`);
+    ok(B.classes.has("fm-banner-on") && B.dispatched.indexOf("resize") < 0,
+       "hide/show never toggles the reserved strip or dispatches resize");
+  }
+  {
+    /* hidden while consent is pending -> consent resolving must not create it */
+    let resolveConsent = null;
+    const B = loadBridge({
+      requestConsentInfo: () => new Promise((res) => { resolveConsent = res; }),
+    });
+    B.AdMob.showBanner({});
+    await flush();
+    B.AdMob.hideBanner();
+    await flush();
+    resolveConsent({ status: "NOT_REQUIRED", canRequestAds: true });
+    await flush(); await flush();
+    ok(B.named("showBanner").length === 0, "a banner hidden before consent resolves is never created");
+  }
+  {
+    /* bannerAdSizeChanged: padding stays constant regardless of height */
     const B = loadBridge();
     await B.AdMob.showBanner({});
     await flush();
     B.emit("bannerAdSizeChanged", { width: 320, height: 0 });
-    ok(!B.classes.has("fm-banner-on"), "zero-height banner size reserves nothing");
+    ok(B.classes.has("fm-banner-on"), "zero-height banner size keeps the constant reserved strip");
     B.emit("bannerAdSizeChanged", { width: 320, height: 50 });
-    ok(B.classes.has("fm-banner-on"), "positive banner height reserves the space");
+    ok(B.classes.has("fm-banner-on"), "positive banner height keeps the constant reserved strip");
+    B.clock.tick(500);
+    ok(B.dispatched.indexOf("resize") < 0, "banner size events dispatch no resize");
   }
-  pass("banner: reserves space only when loaded, retries twice, hide cancels retry");
+  pass("banner: constant reserved padding, hide/show decoupled, retries twice, resume after hide");
 
   /* --- P7: interstitial + privacy hooks ---------------------------------- */
   {

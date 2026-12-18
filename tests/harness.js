@@ -1057,27 +1057,46 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     // active gameplay: initBanner (also called by requestReward) must NOT show it
     FM.initBanner(); await flush(); pump(2);
     ok(bannerShows === 0, "the banner is not shown during active gameplay");
-    // menu: returning home shows it with its unit id, latch prevents duplicates
+    // vc13/1.5.5 fallback: HOME never requests the banner (no ad load before PLAY)
     toMenu(); pump(4); await flush();
+    ok(FM.state() === "menu", "home screen reached for the banner deferral check");
+    ok(bannerShows === 0 && bannerReq === null,
+       "the banner is never requested on the home screen (deferred until game over)");
+    ok(FM.ads().banner === false, "the banner state is not marked shown on home");
+    FM.initBanner(); await flush(); pump(2);
+    ok(bannerShows === 0 && bannerHides === 0,
+       "initBanner on the home screen neither shows nor hides anything");
+    // PLAY from home stays quiet (no banner was ever created)
+    click("playBtn"); pump(6); await flush();
+    ok(FM.state() === "play" && bannerShows === 0 && bannerHides === 0,
+       "PLAY from home neither shows nor hides a never-created banner");
+    // game over result card requests/shows it with the unit id, latch prevents duplicates
+    let guard = 0;
+    while (FM.state() === "play" && guard < 400) { dropAt(40 + (guard % 9) * 38); pump(14); guard++; }
+    let g2 = 0;
+    while (FM.state() === "finale" && g2 < 600) { pump(2); g2++; }
+    ok(FM.state() === "over", `banner test reaches the game-over result card (state=${FM.state()}, ${guard} drops)`);
+    await flush(); pump(2);
     ok(bannerReq && bannerReq.adId === "ca-app-pub-TEST/BANNER",
-       "the bottom banner is requested with its unit id on the menu");
+       "the bottom banner is requested with its unit id on the game-over card");
     ok(FM.ads().banner === true, "the banner state is tracked");
-    ok(bannerShows === 1, "returning to the menu shows the banner once");
+    ok(bannerShows === 1, "the game-over card shows the banner once");
     FM.initBanner(); await flush(); pump(2);
     ok(bannerShows === 1, "the initBanner latch does not double-request an active banner");
-    // PLAY hides it; initBanner mid-game cannot bring it back
-    click("playBtn"); pump(6); await flush();
-    ok(bannerHides === 1, "PLAY hides the banner during gameplay");
+    // Play again hides it during the new round; initBanner mid-game cannot bring it back
+    click("againBtn"); pump(6); await flush();
+    ok(FM.state() === "play" && bannerHides === 1,
+       "PLAY again hides the banner during gameplay");
     FM.initBanner(); await flush(); pump(2);
-    ok(bannerShows === 1 && bannerHides === 1, "initBanner/requestReward cannot resurface the banner mid-game");
-    // game over result screen shows it again (popExit: finale -> finishGame -> goHome)
-    click("homeBtn2"); pump(6); await flush();
-    ok(FM.state() === "menu" && bannerShows === 2, "returning home shows the banner again");
-    click("playBtn"); pump(6); await flush();
-    ok(bannerHides === 2, "a new round hides the banner again");
+    ok(bannerShows === 1 && bannerHides === 1,
+       "initBanner/requestReward cannot resurface the banner mid-game");
+    // popExit path: finale -> finishGame "over" (show) -> goHome "menu" (hide)
     FM.popExit(); pump(90); await flush();
-    ok(FM.state() === "menu" && bannerShows === 3 && bannerHides === 2,
-       "game-over shows the banner once; the immediate goHome does not re-request it");
+    ok(FM.state() === "menu" && bannerShows === 2 && bannerHides === 2,
+       "popExit shows the banner on the game-over card once, then goHome hides it");
+    FM.initBanner(); await flush(); pump(2);
+    ok(bannerShows === 2 && bannerHides === 2,
+       "the home screen stays banner-free after returning from game over");
 
     /* ------------------------------------------ wake lock, replay + in flight */
     toMenu();

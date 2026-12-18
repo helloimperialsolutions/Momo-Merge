@@ -278,10 +278,11 @@
        body.fm-banner-on and re-dispatched a window resize, so every show/hide
        (or a banner load landing mid-round) changed #gameCanvas' CSS box and
        forced a full layout()/physics remap. The game now hides the banner
-       during active gameplay and shows it on menu / game-over screens; the
-       padding stays constant in native builds (non-native / ads-skipped hosts
-       never reach this code). A failed load still gets two quiet retries
-       (45s apart).                                                          */
+       during active gameplay and shows it only on the game-over result card
+       (state "over"; vc13/1.5.5 never requests it on the menu/home screen
+       before a PLAY); the padding stays constant in native builds (non-native
+       / ads-skipped hosts never reach this code). A failed load still gets
+       two quiet retries (45s apart).                                        */
     var bannerRequested = false;
     var bannerId = "";
     var bannerCreated = false;

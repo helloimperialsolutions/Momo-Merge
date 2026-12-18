@@ -3066,17 +3066,21 @@ function interstitialDemo(done){
     } else cnt.textContent=n;
   },800);
 }
-/* Banner visibility follows the game screen: hidden during the active round
-   (play / finale) and shown on the menu and the game-over result card. The
-   bridge reserves the native 64px strip independently of visibility, so this
-   never changes the canvas box or triggers a mid-game layout/resize. */
+/* Banner visibility follows the game screen. vc13/1.5.5 (fallback after the
+   vc12 device test): the banner is requested/shown ONLY on the game-over
+   result card (state "over"). It is never started on the home/menu screen
+   before a PLAY -- on-device evidence showed banner/ad load on HOME before
+   PLAY caused severe WebView lag even when the banner was hidden during the
+   round (vc12). Leaving the result card (PLAY again / Continue / Home) hides
+   it. The bridge reserves the native 64px strip independently of visibility,
+   so this never changes the canvas box or triggers a mid-game layout/resize. */
 var bannerActive=false;
 function syncBanner(){
   if(adsSkipped()) return;
   try{
     if(detectHost()!=="admob") return;
     if(!window.AdMob) return;
-    if(!(state==="menu"||state==="over")){
+    if(state!=="over"){
       if(!bannerActive) return;
       bannerActive=false;
       if(typeof window.AdMob.hideBanner!=="function") return;

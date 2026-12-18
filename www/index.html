@@ -2731,6 +2731,10 @@ function finishGame(){
   document.getElementById("overOv").classList.remove("hide");
   /* gameplay interstitial: after the first game, then every 3rd game */
   if(interstitialDue()) showInterstitial();
+  /* vc14/1.5.6: the rewarded preload starts here -- after PLAY, on the result
+     card -- never at launch / before the first PLAY. On web/portal hosts this
+     is a no-op; the bridge dedupes and gates consent + init. */
+  preloadReward();
   refreshStartChips();
 }
 function doContinue(){
@@ -3097,8 +3101,13 @@ function syncBanner(){
 }
 function initBanner(){ syncBanner(); }
 function bootAds(){
+  /* vc14/1.5.6: no UMP request, no AdMob SDK initialize and no rewarded
+     preload at launch. vc13 (banner only on the game-over card) still showed
+     Ads jsLoaded events before the first PLAY -- fired by the launch rewarded
+     preload -- and the severe WebView lag persisted. First ad work now waits
+     for the game-over card (finishGame) or an explicit reward tap; the bridge
+     consent gate is unchanged (UMP before initialize before any ad request). */
   initBanner();
-  preloadReward();
 }
 
 function requestReward(cb){

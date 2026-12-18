@@ -1009,11 +1009,12 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     delete sandbox.window.GD_OPTIONS;
 
     /* -------------------------------------------------- AdMob via Capacitor */
-    let prepared = null, shown = 0;
+    let prepared = null, shown = 0, preloads = 0, preloadArg = null;
     sandbox.window.Capacitor = { isNativePlatform: () => true };
     sandbox.window.AdMob = {
       prepareRewardVideoAd: (o) => { prepared = o; return Promise.resolve(); },
       showRewardVideoAd: () => { shown++; return Promise.resolve(); },
+      preloadRewardVideoAd: (o) => { preloadArg = o; preloads++; return Promise.resolve(); },
     };
     ok(FM.host() === "admob", "detects AdMob inside a native Capacitor shell");
     toPlay();
@@ -1040,6 +1041,21 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     ok(shown === 1, `showRewardVideoAd called exactly once (got ${shown})`);
     ok(FM.frozen(), "AdMob grants the reward once an ad unit is configured");
     pass("AdMob: fails clean without an id, grants with one");
+
+    // vc14/1.5.6: all first ad work (UMP / SDK init / rewarded preload) is
+    // deferred past PLAY -- bootAds no longer preloads; finishGame does.
+    const bootSrc = PAGE_SRC.slice(PAGE_SRC.indexOf("function bootAds()"),
+      PAGE_SRC.indexOf("function requestReward(cb)"));
+    ok(bootSrc.length > 0 && !/preloadReward\s*\(/.test(bootSrc),
+       "vc14: bootAds does not preload the rewarded ad at launch");
+    const finSrc = PAGE_SRC.slice(PAGE_SRC.indexOf("function finishGame()"),
+      PAGE_SRC.indexOf("function doContinue()"));
+    ok(finSrc.length > 0 && /preloadReward\s*\(/.test(finSrc),
+       "vc14: the rewarded preload starts on the game-over card (finishGame)");
+    // After the rewarded ad above the game re-preloads once (existing flow).
+    const preloadBase = preloads;
+    ok(preloadBase === 1 && preloadArg && preloadArg.adId === "ca-app-pub-TEST/REWARDED",
+       `vc14: a completed rewarded ad still re-preloads the next one (got ${preloadBase})`);
 
     // interstitial + banner on the native path
     let prepInt = null, shownInt = 0, bannerReq = null, bannerShows = 0, bannerHides = 0;
@@ -1070,6 +1086,8 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     click("playBtn"); pump(6); await flush();
     ok(FM.state() === "play" && bannerShows === 0 && bannerHides === 0,
        "PLAY from home neither shows nor hides a never-created banner");
+    ok(preloads === preloadBase,
+       `vc14: no rewarded preload on home or at PLAY before the game-over card (got ${preloads})`);
     // game over result card requests/shows it with the unit id, latch prevents duplicates
     let guard = 0;
     while (FM.state() === "play" && guard < 400) { dropAt(40 + (guard % 9) * 38); pump(14); guard++; }
@@ -1081,6 +1099,8 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
        "the bottom banner is requested with its unit id on the game-over card");
     ok(FM.ads().banner === true, "the banner state is tracked");
     ok(bannerShows === 1, "the game-over card shows the banner once");
+    ok(preloads === preloadBase + 1 && preloadArg && preloadArg.adId === "ca-app-pub-TEST/REWARDED",
+       `vc14: the game-over card also starts the first rewarded preload (got ${preloads})`);
     FM.initBanner(); await flush(); pump(2);
     ok(bannerShows === 1, "the initBanner latch does not double-request an active banner");
     // Play again hides it during the new round; initBanner mid-game cannot bring it back

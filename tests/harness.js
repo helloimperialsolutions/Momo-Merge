@@ -482,14 +482,34 @@ phase("B", "Overflow -> finale cascade -> game over");
 }
 
 /* ================================================================== PHASE C */
-phase("C", "Continue (ad) and Again (replay)");
+phase("C", "Continue (rewarded ad) and Again (replay)");
 {
   const scoreBefore = els.finalScore.textContent;
   ok(!!els.continueBtn, "continue button exists on the end popup");
+
+  // vc16/1.5.8: continue is rewarded-gated. A failed/early-closed ad must not
+  // revive, must leave the card visible and must not change the score.
+  let cgType = null;
+  sandbox.window.CrazyGames = {
+    SDK: { ad: { requestAd: (t, cb) => {
+      cgType = t; cb.adStarted(); cb.adError({ code: "unfilled" });
+    } } },
+  };
+  ok(FM.host() === "crazygames", `continue failure path pins the CrazyGames host (got "${FM.host()}")`);
   click("continueBtn"); pump(10);
+  ok(cgType === "rewarded", `continue asks for a rewarded ad (got "${cgType}")`);
+  ok(FM.state() === "over", `a failed continue ad grants no revive (state=${FM.state()})`);
+  ok(!els.overOv.classList.contains("hide"), "the game-over card stays visible after a failed continue ad");
+  ok(els.finalScore.textContent === scoreBefore, "the final score is unchanged after a failed continue ad");
+  delete sandbox.window.CrazyGames;
+
+  // demo rewarded success: countdown runs, reward pays, board revives empty
+  const ivBefore = intervalLog.length;
+  click("continueBtn"); pump(10);
+  ok(intervalLog.length > ivBefore, "demo: continue ran the rewarded countdown");
   ok(FM.state() === "play", `continue revives into play (state=${FM.state()})`);
   ok(FM.count() === 0, `continue revives onto an EMPTY board (count=${FM.count()})`);
-  pass("continue -> empty board, game live");
+  pass("continue -> rewarded ad gates the revive, empty board live");
 
   // Fill again to reach game over, then test Replay.
   let guard = 0;
@@ -1180,6 +1200,99 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     sandbox.window.FM_TESTERS_SKIP_ADS = ALPHA_SKIP_;
   });
 }
+
+/* ================================================================== PHASE K+ */
+/* vc16/1.5.8: a slow game-over interstitial locks the result card until the ad
+   settles, so a late ad can never land on top of an already-started round. */
+pending.push(async () => {
+  const toMenuP = () => { if (FM.state() !== "menu") { click("homeBtn2"); pump(4); } };
+  delete sandbox.window.FM_HOST;
+  delete sandbox.window.AdMob;
+  delete sandbox.window.CrazyGames;
+  delete sandbox.window.gdsdk;
+  delete sandbox.window.GD_OPTIONS;
+  ok(FM.host() === "demo", `ad-lock test starts on the demo host (got "${FM.host()}")`);
+  toMenuP(); click("playBtn"); pump(6);
+  ok(FM.state() === "play", `ad-lock test starts a fresh demo round (state=${FM.state()})`);
+
+  const fillToOver = () => {
+    let guard = 0;
+    while (FM.state() === "play" && guard < 500) { dropAt(40 + (guard % 9) * 38); pump(14); guard++; }
+    let g2 = 0;
+    while (FM.state() === "finale" && g2 < 600) { pump(2); g2++; }
+  };
+
+  // Align so the NEXT finishGame lands on interstitialDue() === true.
+  let align = 0;
+  while (FM.ads().games % 3 !== 0 && align < 2) {
+    fillToOver();
+    ok(FM.state() === "over", `alignment game finished (state=${FM.state()}, games=${FM.ads().games})`);
+    click("againBtn"); pump(10);
+    ok(FM.state() === "play", `alignment replay started (state=${FM.state()})`);
+    align++;
+  }
+  ok(FM.ads().games % 3 === 0, `aligned for a due interstitial on the next game over (games=${FM.ads().games})`);
+
+  sandbox.window.FM_HOST = "admob";
+  sandbox.window.FM_ADMOB_INTERSTITIAL = "ca-app-pub-TEST/INTER-LOCK";
+  sandbox.window.FM_ADMOB_BANNER = "ca-app-pub-TEST/BANNER-LOCK";
+  let resInter = null, showInter = null, shownInter = 0;
+  sandbox.window.AdMob = {
+    prepareInterstitial: () => new Promise((res) => { resInter = res; }),
+    showInterstitial: () => { shownInter++; return new Promise((res) => { showInter = res; }); },
+    showBanner: () => Promise.resolve(),
+    hideBanner: () => Promise.resolve(),
+    prepareRewardVideoAd: () => Promise.reject(new Error("no rewarded in ad-lock test")),
+    showRewardVideoAd: () => Promise.reject(new Error("no rewarded in ad-lock test")),
+  };
+  ok(FM.host() === "admob", `the ad-lock round pins the AdMob host (got "${FM.host()}")`);
+
+  // Fill to the finale with instant timers (drop cooldown), THEN defer timers
+  // so the interstitial's 30s safety net stays pending while we assert the lock.
+  let fillGuard = 0;
+  while (FM.state() === "play" && fillGuard < 500) { dropAt(40 + (fillGuard % 9) * 38); pump(14); fillGuard++; }
+  ok(FM.state() === "finale", `the interstitial round reaches the finale (state=${FM.state()}, ${fillGuard} drops)`);
+  setTimers("deferred");
+  let gFin = 0;
+  while (FM.state() === "finale" && gFin < 600) { pump(2); gFin++; }
+  ok(FM.state() === "over", `interstitial game reaches game over (games=${FM.ads().games})`);
+  ok(!els.overOv.classList.contains("hide"), "the over card is visible while the interstitial is pending");
+  ok(els.overOv.classList.contains("overWait"), "the over card is locked (overWait) while the interstitial is pending");
+  ok(shownInter === 0 && !!resInter && !showInter,
+     "the interstitial is still preparing (no showInterstitial yet)");
+
+  // Every way out of the card is inert until the ad settles.
+  click("againBtn"); pump(4);
+  ok(FM.state() === "over" && !els.overOv.classList.contains("hide"), "againBtn is blocked while the interstitial locks the card");
+  click("continueBtn"); pump(4);
+  ok(FM.state() === "over" && !els.overOv.classList.contains("hide"), "continueBtn is blocked while the interstitial locks the card");
+  click("homeBtn3"); pump(4);
+  ok(FM.state() === "over" && !els.overOv.classList.contains("hide"), "homeBtn3 is blocked while the interstitial locks the card");
+  click("homeBtn"); pump(4);
+  ok(FM.state() === "over" && !els.overOv.classList.contains("hide"), "the header homeBtn is blocked while the interstitial locks the card");
+  click("restartBtn"); pump(4);
+  ok(FM.state() === "over" && !els.overOv.classList.contains("hide"), "restartBtn is blocked while the interstitial locks the card");
+  ok(shownInter === 0, "blocked taps never started another ad");
+
+  resInter();
+  await flush(); await flush();
+  ok(shownInter === 1 && !!showInter, `the interstitial shows once prepare resolves (shown=${shownInter})`);
+  ok(els.overOv.classList.contains("overWait"), "the card stays locked while the interstitial is on screen");
+
+  showInter(true);
+  await flush(); await flush(); pump(4);
+  ok(!els.overOv.classList.contains("overWait"), "the card unlocks when the interstitial completes");
+  ok(FM.state() === "over" && !els.overOv.classList.contains("hide"), "the unlocked card is still the game-over card");
+
+  setTimers("instant");
+  click("againBtn"); pump(10);
+  ok(FM.state() === "play", `againBtn works once the interstitial unlocks (state=${FM.state()})`);
+  delete sandbox.window.FM_HOST;
+  delete sandbox.window.AdMob;
+  delete sandbox.window.FM_ADMOB_INTERSTITIAL;
+  delete sandbox.window.FM_ADMOB_BANNER;
+  pass("interstitial lock: card inert until the ad settles, then replay works");
+});
 
 /* ================================================================== PHASE L */
 /* The UI overhaul: portrait nudge, a home dock that cannot shift, the
@@ -2196,6 +2309,7 @@ phase("M", "Economy: diamonds, challenges, shop, profile, ranks");
 
     // (2) the reward-ad overlay sits above every popup
     ok(/#adOv\{z-index:200/.test(PAGE_SRC), "the ad overlay is stacked above every popup");
+    ok(!/backdrop-filter\s*:\s*blur\(/.test(PAGE_SRC), "no full-screen backdrop-filter blur remains on overlays");
     ok(!/[^.]\bconfirm\(/.test(PAGE_SRC.replace(/askConfirm|closeConfirm/g, "")), "no browser confirm() remains in the game");
     ok(!PAGE_SRC.includes("prompt("), "no browser prompt() remains in the game");
     ok(!PAGE_SRC.includes("Ghost pace") && !PAGE_SRC.includes("store.pace"), "the ghost pace system is gone");

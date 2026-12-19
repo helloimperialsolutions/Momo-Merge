@@ -368,7 +368,7 @@ var state="menu";
 var score=0, cur={st:0,sp:0}, nxt={st:0,sp:0}, q2={st:0,sp:0}, q3={st:0,sp:0}, aimX=0, canDrop=true;
 var overLineSince=0, overGraceUntil=0, shake=0, flashT=0;
 var effects={rings:[],parts:[],floats:[],ghosts:[],confetti:[],banner:null};
-var usedContinue=false;
+var usedContinue=false, overLocked=false, overLockGen=0;
 var powers={sweep:1,undo:1,freeze:1}, pendingBoost=[], lastDrop=null, physAcc=0, physAlpha=0;
 var popArmed=false, popJustFired=false;
 var frozenUntil=0, held=null, freezeHintShown=false;
@@ -402,6 +402,7 @@ function layout(){
   DPR=Math.min(window.devicePixelRatio||1,1.5);
   cv.width=W*DPR; cv.height=H*DPR; cx.setTransform(DPR,0,0,DPR,0,0);
   _menuStatic=false;
+  _pauseDrawn=false;
   /* FULL-BASKET CONTAIN: never crop petals, handles or any corner.
      A single uniform scale keeps the original photograph undistorted.
      Reserve room below for the 56px fruit evolution strip. */
@@ -1308,7 +1309,7 @@ function draw(){
   }
   cx.fillStyle=_vigG; cx.fillRect(0,0,W,H);
 }
-var _vigW=-1,_vigG=null,_topVigH=-1,_topVig=null,_menuStatic=false;
+var _vigW=-1,_vigG=null,_topVigH=-1,_topVig=null,_menuStatic=false,_pauseDrawn=false;
 function drawPills(){
   if(state!=="play") return;
   var y=geo.boxY+16;
@@ -1593,9 +1594,25 @@ function finishGame(){
      T("tip"));
   document.getElementById("continueBtn").style.display=usedContinue?"none":"block";
   if(!document.getElementById("rankOv").classList.contains("hide")) buildLeaderboard();
-  document.getElementById("overOv").classList.remove("hide");
-  /* gameplay interstitial: after the first game, then every 3rd game */
-  if(interstitialDue()) showInterstitial();
+  var overEl=document.getElementById("overOv");
+  overEl.classList.remove("hide");
+  /* gameplay interstitial: after the first game, then every 3rd game.
+     vc16/1.5.8: lock the result card until the interstitial settles, so a
+     slow ad can never land on top of an already-started next round. */
+  if(interstitialDue()){
+    overLocked=true;
+    overEl.classList.add("overWait");
+    var lockGen=++overLockGen;
+    showInterstitial(function(){
+      if(overLockGen!==lockGen) return;
+      overLocked=false;
+      overEl.classList.remove("overWait");
+    });
+  } else {
+    overLockGen++;
+    overLocked=false;
+    overEl.classList.remove("overWait");
+  }
   /* vc15/1.5.7: no background rewarded load starts on the game-over card.
      The card already requests the banner and (when due) the interstitial;
      a rewarded load started alongside them could keep GMA media work alive
@@ -1776,6 +1793,8 @@ function resetAdFlowState(){
      ad-flow flags and no stale ad overlay. Game-over ad work must never
      leak pause/mute/busy/finale-exit state into active play. */
   adPrevState=null; adMuted=false; adBusy=false; finaleExit=false;
+  overLocked=false; overLockGen++;
+  var ovE=document.getElementById("overOv"); if(ovE) ovE.classList.remove("overWait");
   resetAdOv();
 }
 function adLoading(on){
@@ -1789,11 +1808,13 @@ function adLoading(on){
   }catch(e){}
 }
 function rewardFailed(){
+  adBusy=false;
   adMute(false); resetAdOv();
   adResume();
   notify(T("adFail"));
 }
 function rewardGranted(cb){
+  adBusy=false;
   adMute(false); resetAdOv();
   adResume(); sfxCoin(); buzz(20); cb();
 }
@@ -1852,7 +1873,6 @@ var adBusy=false;
 function adAdMob(cb){
   var id=window.FM_ADMOB_REWARDED||"";
   if(!id){ rewardFailed(); return; }
-  if(adBusy) return;
   adBusy=true;
   adPause(); adMute(true); adLoading(true);
   try{
@@ -1986,8 +2006,10 @@ function requestReward(cb){
   /* Testers phase: the reward is granted straight away -- no overlay, no
      SDK, no extra toast. Exactly one code path pays out, as always. */
   if(adsSkipped()){ cb(); return; }
+  if(adBusy) return;
   initBanner();
   HOST=detectHost();
+  adBusy=true;
   if(HOST==="crazygames")       return adCrazyGames(cb);
   if(HOST==="gamedistribution") return adGameDistribution(cb);
   if(HOST==="admob")            return adAdMob(cb);
@@ -2422,10 +2444,21 @@ document.getElementById("contBtn").addEventListener("click",function(){
   continueGame();
 });
 document.getElementById("againBtn").addEventListener("click",function(){
+  if(overLocked) return;
   document.getElementById("overOv").classList.add("hide"); sessionAch=[]; newRound();
 });
-document.getElementById("continueBtn").addEventListener("click",doContinue);
+document.getElementById("continueBtn").addEventListener("click",function(){
+  ac();
+  if(state!=="over"||overLocked||usedContinue) return;
+  /* vc16/1.5.8: continue is rewarded-gated; only a completed ad revives.
+     fail/early close -> no cb, card stays visible. */
+  requestReward(function(){
+    if(state!=="over") return;
+    doContinue();
+  });
+});
 document.getElementById("restartBtn").addEventListener("click",function(){
+  if(overLocked) return;
   if(state==="play"&&score>0){
     askConfirm("↺","Start a new game?",T("confirmRestart"),"New game",function(){
       document.getElementById("overOv").classList.add("hide");
@@ -2472,6 +2505,7 @@ function goHome(){
   refreshStartChips(); updatePowerUI();
 }
 document.getElementById("homeBtn").addEventListener("click",function(){
+  if(overLocked) return;
   if(state==="play"&&score>0){
     askConfirm("🏠","Go home?",T("confirmHome"),"Go home",function(){ goHome(); },
       T("popExit"),function(){ popAndExit(); });
@@ -2480,7 +2514,10 @@ document.getElementById("homeBtn").addEventListener("click",function(){
   goHome();
 });
 document.getElementById("homeBtn2").addEventListener("click",goHome);
-document.getElementById("homeBtn3").addEventListener("click",goHome);
+document.getElementById("homeBtn3").addEventListener("click",function(){
+  if(overLocked) return;
+  goHome();
+});
 var pausedByVol=false, volOpen=false;
 function updateVolIcon(){
   var ic=muted?"🔇":(volMaster>0.6?"🔊":volMaster>0.25?"🔉":"");
@@ -3738,7 +3775,15 @@ function loop(t){
       }
     });
   }
-  draw();
+  if(state==="pause"){
+    /* vc16/1.5.8 perf: a paused board is frozen -- repaint it once (the ad or
+       volume popup dims it, physics is off) and skip the 60fps canvas redraw
+       until something moves again. layout() resets the latch on resize. */
+    if(!_pauseDrawn){ _pauseDrawn=true; draw(); }
+  } else {
+    _pauseDrawn=false;
+    draw();
+  }
   requestAnimationFrame(loop);
 }
 initScreen();

@@ -9,12 +9,19 @@
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
 
-        <!-- AdMob App ID. This is Google's official TEST id so the build runs
-             out-of-the-box. REPLACE with your real App ID from AdMob before a
-             production release, or real ads will not fill. -->
+        <!-- AdMob App ID (real, production). -->
         <meta-data
             android:name="com.google.android.gms.ads.APPLICATION_ID"
             android:value="ca-app-pub-5002697332409715~8386435012" />
+
+        <!-- Google's documented switches for lighter SDK start-up and ad loading
+             (less main-thread work when the first ad is requested). -->
+        <meta-data
+            android:name="com.google.android.gms.ads.flag.OPTIMIZE_INITIALIZATION"
+            android:value="true" />
+        <meta-data
+            android:name="com.google.android.gms.ads.flag.OPTIMIZE_AD_LOADING"
+            android:value="true" />
 
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|navigation"

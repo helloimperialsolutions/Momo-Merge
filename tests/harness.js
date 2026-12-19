@@ -1042,20 +1042,21 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     ok(FM.frozen(), "AdMob grants the reward once an ad unit is configured");
     pass("AdMob: fails clean without an id, grants with one");
 
-    // vc14/1.5.6: all first ad work (UMP / SDK init / rewarded preload) is
-    // deferred past PLAY -- bootAds no longer preloads; finishGame does.
+    // vc14/1.5.6: no rewarded preload at launch. vc15/1.5.7: no background
+    // rewarded preload anywhere -- prepare runs only on an explicit reward tap.
+    // (BANNER_ALWAYS=true means the banner itself is the launch-time ad work.)
     const bootSrc = PAGE_SRC.slice(PAGE_SRC.indexOf("function bootAds()"),
       PAGE_SRC.indexOf("function requestReward(cb)"));
     ok(bootSrc.length > 0 && !/preloadReward\s*\(/.test(bootSrc),
        "vc14: bootAds does not preload the rewarded ad at launch");
     const finSrc = PAGE_SRC.slice(PAGE_SRC.indexOf("function finishGame()"),
       PAGE_SRC.indexOf("function doContinue()"));
-    ok(finSrc.length > 0 && /preloadReward\s*\(/.test(finSrc),
-       "vc14: the rewarded preload starts on the game-over card (finishGame)");
-    // After the rewarded ad above the game re-preloads once (existing flow).
+    ok(finSrc.length > 0 && !/preloadReward\s*\(/.test(finSrc),
+       "vc15: no background rewarded preload starts on the game-over card (finishGame)");
+    // After the rewarded ad above no background re-preload is scheduled.
     const preloadBase = preloads;
-    ok(preloadBase === 1 && preloadArg && preloadArg.adId === "ca-app-pub-TEST/REWARDED",
-       `vc14: a completed rewarded ad still re-preloads the next one (got ${preloadBase})`);
+    ok(preloadBase === 0 && preloadArg === null,
+       `vc15: a completed rewarded ad schedules no background re-preload (got ${preloadBase})`);
 
     // interstitial + banner on the native path
     let prepInt = null, shownInt = 0, bannerReq = null, bannerShows = 0, bannerHides = 0;
@@ -1070,25 +1071,28 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     await flush(); await flush(); pump(2);
     ok(prepInt && prepInt.adId === "ca-app-pub-TEST/INTER", "the interstitial unit id is passed through");
     ok(shownInt === 1 && intDone, "the AdMob interstitial shows and completes");
-    // active gameplay: initBanner (also called by requestReward) must NOT show it
+    // vc15/1.5.7 BANNER_ALWAYS=true: initBanner (also called by requestReward)
+    // shows the banner during active gameplay too, once; the latch prevents
+    // duplicate requests while the banner stays active across all screens.
     FM.initBanner(); await flush(); pump(2);
-    ok(bannerShows === 0, "the banner is not shown during active gameplay");
-    // vc13/1.5.5 fallback: HOME never requests the banner (no ad load before PLAY)
+    ok(bannerShows === 1 && bannerReq && bannerReq.adId === "ca-app-pub-TEST/BANNER",
+       "BANNER_ALWAYS: initBanner shows the bottom banner once during active gameplay");
+    ok(FM.ads().banner === true, "the banner state is tracked once shown");
+    // HOME keeps the same active banner (no hide/show churn)
     toMenu(); pump(4); await flush();
-    ok(FM.state() === "menu", "home screen reached for the banner deferral check");
-    ok(bannerShows === 0 && bannerReq === null,
-       "the banner is never requested on the home screen (deferred until game over)");
-    ok(FM.ads().banner === false, "the banner state is not marked shown on home");
+    ok(FM.state() === "menu", "home screen reached for the banner always-on check");
+    ok(bannerShows === 1 && bannerHides === 0 && bannerReq && bannerReq.adId === "ca-app-pub-TEST/BANNER",
+       "BANNER_ALWAYS: the same banner stays requested on the home screen");
     FM.initBanner(); await flush(); pump(2);
-    ok(bannerShows === 0 && bannerHides === 0,
-       "initBanner on the home screen neither shows nor hides anything");
-    // PLAY from home stays quiet (no banner was ever created)
+    ok(bannerShows === 1 && bannerHides === 0,
+       "initBanner on the home screen neither re-shows nor hides the active banner");
+    // PLAY from home keeps the banner active (no extra show/hide)
     click("playBtn"); pump(6); await flush();
-    ok(FM.state() === "play" && bannerShows === 0 && bannerHides === 0,
-       "PLAY from home neither shows nor hides a never-created banner");
+    ok(FM.state() === "play" && bannerShows === 1 && bannerHides === 0,
+       "BANNER_ALWAYS: PLAY from home keeps the active banner without show/hide churn");
     ok(preloads === preloadBase,
-       `vc14: no rewarded preload on home or at PLAY before the game-over card (got ${preloads})`);
-    // game over result card requests/shows it with the unit id, latch prevents duplicates
+       `vc15: no rewarded preload on home or at PLAY before the game-over card (got ${preloads})`);
+    // game over result card keeps the same banner; latch prevents duplicates
     let guard = 0;
     while (FM.state() === "play" && guard < 400) { dropAt(40 + (guard % 9) * 38); pump(14); guard++; }
     let g2 = 0;
@@ -1098,25 +1102,26 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
     ok(bannerReq && bannerReq.adId === "ca-app-pub-TEST/BANNER",
        "the bottom banner is requested with its unit id on the game-over card");
     ok(FM.ads().banner === true, "the banner state is tracked");
-    ok(bannerShows === 1, "the game-over card shows the banner once");
-    ok(preloads === preloadBase + 1 && preloadArg && preloadArg.adId === "ca-app-pub-TEST/REWARDED",
-       `vc14: the game-over card also starts the first rewarded preload (got ${preloads})`);
+    ok(bannerShows === 1 && bannerHides === 0,
+       "the game-over card keeps the banner without a duplicate request");
+    ok(preloads === preloadBase,
+       `vc15: the game-over card starts no background rewarded preload (got ${preloads})`);
     FM.initBanner(); await flush(); pump(2);
     ok(bannerShows === 1, "the initBanner latch does not double-request an active banner");
-    // Play again hides it during the new round; initBanner mid-game cannot bring it back
+    // Play again keeps it active during the new round; initBanner mid-game cannot duplicate it
     click("againBtn"); pump(6); await flush();
-    ok(FM.state() === "play" && bannerHides === 1,
-       "PLAY again hides the banner during gameplay");
+    ok(FM.state() === "play" && bannerShows === 1 && bannerHides === 0,
+       "BANNER_ALWAYS: PLAY again keeps the banner active during gameplay");
     FM.initBanner(); await flush(); pump(2);
-    ok(bannerShows === 1 && bannerHides === 1,
-       "initBanner/requestReward cannot resurface the banner mid-game");
-    // popExit path: finale -> finishGame "over" (show) -> goHome "menu" (hide)
+    ok(bannerShows === 1 && bannerHides === 0,
+       "initBanner/requestReward cannot duplicate or hide the active banner mid-game");
+    // popExit path: finale -> finishGame "over" -> goHome "menu"; banner stays up
     FM.popExit(); pump(90); await flush();
-    ok(FM.state() === "menu" && bannerShows === 2 && bannerHides === 2,
-       "popExit shows the banner on the game-over card once, then goHome hides it");
+    ok(FM.state() === "menu" && bannerShows === 1 && bannerHides === 0,
+       "popExit back to home keeps the single active banner without hide/show churn");
     FM.initBanner(); await flush(); pump(2);
-    ok(bannerShows === 2 && bannerHides === 2,
-       "the home screen stays banner-free after returning from game over");
+    ok(bannerShows === 1 && bannerHides === 0,
+       "the home screen keeps the same banner after returning from game over");
 
     /* ------------------------------------------ wake lock, replay + in flight */
     toMenu();
@@ -3220,14 +3225,18 @@ pending.push(async () => {
        "showBanner failure is logged with its reason");
   }
   {
-    /* hideBanner keeps padding constant and dispatches no resize */
+    /* hideBanner destroys the native view (vc15/1.5.7) and keeps padding
+       constant, dispatching no resize */
     const B = loadBridge();
     await B.AdMob.showBanner({});
     await flush();
     B.emit("bannerAdLoaded");
     await B.AdMob.hideBanner();
     await flush();
-    ok(B.named("hideBanner").length === 1, "hideBanner reaches the plugin");
+    ok(B.named("removeBanner").length === 1 && B.named("hideBanner").length === 0,
+       "hideBanner destroys the native banner view via removeBanner");
+    ok(B.logs.some((l) => l.level === "log" && /banner destroyed/.test(l.msg)),
+       "the destroyed banner is logged under [FMAdMob]");
     ok(B.classes.has("fm-banner-on"), "hideBanner keeps the constant reserved strip");
     ok(B.dispatched.indexOf("resize") < 0, "hideBanner dispatches no resize (box never changes)");
 
@@ -3238,26 +3247,28 @@ pending.push(async () => {
     Bc.emit("bannerAdFailedToLoad", { message: "no fill" });
     await Bc.AdMob.hideBanner();
     await flush();
-    ok(Bc.named("hideBanner").length === 0, "a destroyed (failed) banner needs no native hide");
+    ok(Bc.named("hideBanner").length === 0 && Bc.named("removeBanner").length === 0,
+       "a destroyed (failed) banner needs no native hide/remove");
     Bc.clock.tick(120000); await flush();
     ok(Bc.named("showBanner").length === 1, "hideBanner cancels the pending retry timer");
 
-    const B2 = loadBridge({ hideBanner: () => Promise.reject(new Error("never shown")) });
+    const B2 = loadBridge({ removeBanner: () => Promise.reject(new Error("never shown")) });
     await B2.AdMob.showBanner({});
     await flush();
     let threw = false;
     try { await B2.AdMob.hideBanner(); } catch (e) { threw = true; }
-    ok(!threw, "a hideBanner rejection is swallowed");
-    ok(B2.logs.some((l) => l.level === "warn" && /hideBanner failed/.test(l.msg)),
-       "the swallowed hideBanner error is still logged");
+    ok(!threw, "a removeBanner rejection is swallowed");
+    ok(B2.logs.some((l) => l.level === "warn" && /removeBanner failed/.test(l.msg)),
+       "the swallowed removeBanner error is still logged");
     const B3 = loadBridge();
     await B3.AdMob.hideBanner();
     await flush();
-    ok(B3.named("hideBanner").length === 0 && B3.named("initialize").length === 0,
+    ok(B3.named("hideBanner").length === 0 && B3.named("removeBanner").length === 0 &&
+       B3.named("initialize").length === 0,
        "hiding a banner that was never created skips the SDK entirely");
   }
   {
-    /* hide -> show resumes the paused native view before reloading its ad */
+    /* hide destroys the view; show creates a fresh one */
     const B = loadBridge();
     await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
     await flush();
@@ -3266,13 +3277,31 @@ pending.push(async () => {
     await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
     await flush();
     const names = B.names();
-    const ri = names.indexOf("resumeBanner");
-    const hidesAt = names.lastIndexOf("hideBanner");
+    const removeAt = names.lastIndexOf("removeBanner");
     const showsAt = names.lastIndexOf("showBanner");
-    ok(ri > hidesAt && ri < showsAt,
-       `a hidden banner is resumed before showBanner reloads (${names.join(" -> ")})`);
+    ok(removeAt > names.indexOf("showBanner") && removeAt < showsAt,
+       `hide destroys the native banner before showBanner creates a fresh one (${names.join(" -> ")})`);
+    ok(B.named("resumeBanner").length === 0 && B.named("hideBanner").length === 0,
+       "the destroyed banner is recreated instead of resumed");
     ok(B.classes.has("fm-banner-on") && B.dispatched.indexOf("resize") < 0,
        "hide/show never toggles the reserved strip or dispatches resize");
+  }
+  {
+    /* older plugin without removeBanner: fall back to hide + resume */
+    const B = loadBridge({ omit: ["removeBanner"] });
+    await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
+    await flush();
+    await B.AdMob.hideBanner();
+    await flush();
+    ok(B.named("hideBanner").length === 1 && B.named("removeBanner").length === 0,
+       "without removeBanner the bridge falls back to hideBanner");
+    await B.AdMob.showBanner({ adId: "ca-app-pub-TEST/BANNER" });
+    await flush();
+    const names = B.names();
+    const hideAt = names.indexOf("hideBanner");
+    const resumeAt = names.indexOf("resumeBanner");
+    ok(resumeAt > hideAt && resumeAt < names.lastIndexOf("showBanner"),
+       `older plugins resume the hidden banner before showBanner reloads (${names.join(" -> ")})`);
   }
   {
     /* hidden while consent is pending -> consent resolving must not create it */
@@ -3300,7 +3329,7 @@ pending.push(async () => {
     B.clock.tick(500);
     ok(B.dispatched.indexOf("resize") < 0, "banner size events dispatch no resize");
   }
-  pass("banner: constant reserved padding, hide/show decoupled, retries twice, resume after hide");
+  pass("banner: constant reserved padding, destroy on hide, retries twice, resume fallback");
 
   /* --- P7: interstitial + privacy hooks ---------------------------------- */
   {

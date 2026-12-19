@@ -290,6 +290,26 @@
     var bannerRetryTimer = null;
     var bannerRetryCount = 0;
 
+    /* PERF (Dec 2026): hideBanner() only pauses + GONEs the native AdView, so the
+       ad's own WebView (creative JS, timers, video) stays alive inside the same
+       WebView renderer process as the game, for the whole session. Destroying the
+       view when the banner is dismissed frees it; the next game-over creates a
+       fresh one. Flip to false to go back to the old hide/resume behaviour.   */
+    var DESTROY_BANNER_ON_HIDE = true;
+    function dropBanner() {
+      if (DESTROY_BANNER_ON_HIDE && typeof P.removeBanner === "function") {
+        return Promise.resolve(P.removeBanner()).then(function () {
+          bannerCreated = false;
+          bannerHidden = false;
+          diag("log", "banner destroyed");
+        }).catch(function (e) { diag("warn", "removeBanner failed:", errText(e)); });
+      }
+      bannerHidden = true;
+      return Promise.resolve(P.hideBanner()).then(function () {
+        diag("log", "banner hidden");
+      }).catch(function (e) { diag("warn", "hideBanner failed:", errText(e)); });
+    }
+
     function reserveBannerSpace() {
       try {
         if (!document.getElementById("fm-banner-css")) {
@@ -348,11 +368,8 @@
       }).then(function () {
         bannerCreated = true;
         if (!bannerRequested) {
-          /* hideBanner raced the view creation: hide it right away. */
-          bannerHidden = true;
-          return Promise.resolve(P.hideBanner()).catch(function (e) {
-            diag("warn", "hideBanner failed:", errText(e));
-          });
+          /* hide raced the view creation: drop it right away. */
+          return dropBanner();
         }
         bannerHidden = false;
         diag("log", "banner view created (waiting for load)");
@@ -382,10 +399,11 @@
       });
     }
 
-    /* Preloaded rewarded ad: loaded in the background (after consent+init) so
-       a tap can call show immediately instead of waiting 2-3s on a network
-       fetch. prepareRewardVideoAd consumes this cached prepare once; after
-       an ad finishes the game asks for the next preload.                    */
+    /* Preloaded rewarded ad: the bridge keeps this cached prepare available
+       for callers that explicitly ask for it. The game stopped starting
+       background rewarded preloads on game over / after ad completion
+       (vc15/1.5.7), so prepareRewardVideoAd normally runs on the reward tap.
+       When a caller does preload, prepareRewardVideoAd consumes the cache. */
     var rewardPreload = null;
 
     function preloadRewardVideoAd(o) {
@@ -449,9 +467,7 @@
            initialize the SDK before consent resolves. The pending showBanner
            sees bannerRequested=false and stays quiet. */
         if (!bannerCreated) return Promise.resolve();
-        return ensureInit().then(function () { return P.hideBanner(); })
-          .then(function () { diag("log", "banner hidden"); })
-          .catch(function (e) { diag("warn", "hideBanner failed:", errText(e)); });
+        return ensureInit().then(dropBanner);
       },
       /* future-proof hook: a "Privacy options" entry point (AdMob
          "Privacy & messaging" config) can call this from game settings */

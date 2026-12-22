@@ -484,6 +484,11 @@ phase("B", "Overflow -> finale cascade -> game over");
 /* ================================================================== PHASE C */
 phase("C", "Continue (rewarded ad) and Again (replay)");
 {
+  /* vc17/1.5.9 ships ads OFF (FM_TESTERS_SKIP_ADS=true). This phase exercises
+     the rewarded-ad gate itself, so lift the skip for the phase and restore
+     the shipped value when done. */
+  const SHIPPED_SKIP_C = sandbox.window.FM_TESTERS_SKIP_ADS;
+  sandbox.window.FM_TESTERS_SKIP_ADS = false;
   const scoreBefore = els.finalScore.textContent;
   ok(!!els.continueBtn, "continue button exists on the end popup");
 
@@ -521,6 +526,7 @@ phase("C", "Continue (rewarded ad) and Again (replay)");
   ok(FM.state() === "play", "Again starts a fresh game");
   ok(FM.count() === 0, "Again clears the board");
   pass("replay works");
+  sandbox.window.FM_TESTERS_SKIP_ADS = SHIPPED_SKIP_C;
 }
 
 /* ================================================================== PHASE D */
@@ -539,9 +545,9 @@ phase("D", "Sweep / Undo + power ad-economy");
   click("sweepBtn"); pump(2);
   ok(FM.count() === Math.max(0, n0 - small0), `sweep cleared all ${small0} stage 0/1/2 fruits (${n0} -> ${FM.count()})`);
   ok(FM.smallFruits() === 0, "no stage 0/1/2 fruit survives a sweep");
-  ok(els.sweepB.textContent.trim() === "\uD83D\uDCFA", `sweep badge becomes the ad badge (got "${els.sweepB.textContent.trim()}")`);
+  ok(els.sweepB.textContent.trim() === "∞", `sweep badge becomes the free-use badge (got "${els.sweepB.textContent.trim()}")`);
   ok(FM.powers().sweep === 0, "sweep free use consumed");
-  pass(`sweep: ${n0}->${FM.count()}, badge now ad-gated`);
+  pass(`sweep: ${n0}->${FM.count()}, badge now free-use (∞)`);
 
   // Undo gets a clean board: on a board with other fruits, they keep merging
   // after the drop, so a bare count delta proves nothing. One fruit, no
@@ -795,11 +801,10 @@ phase("J", "Unlocked orientation + screen wake lock");
    assertions first, behaviour second. */
 phase("K", "Multi-host ad layer (one codebase, every surface)");
 {
-  /* Production ships window.FM_TESTERS_SKIP_ADS=false (the closed alpha used
-     true). If it is ever on, the skip short-circuits requestReward() before
-     the SDK paths, so the layer below lifts it for the duration of this phase
-     and restores the shipped value afterwards. N6 verifies the shipped value
-     is off and the full ad gate really runs. */
+  /* vc17/1.5.9 ships window.FM_TESTERS_SKIP_ADS=true (ads disabled for
+     launch). The skip short-circuits requestReward() before the SDK paths, so
+     the layer below lifts it for the duration of this phase and restores the
+     shipped value afterwards. N6 verifies the shipped ads-off value. */
   const ALPHA_SKIP_ = sandbox.window.FM_TESTERS_SKIP_ADS;
   sandbox.window.FM_TESTERS_SKIP_ADS = false;
   ok(FM.host() === "demo", `defaults to the demo host with no SDK present (got "${FM.host()}")`);
@@ -1205,6 +1210,10 @@ phase("K", "Multi-host ad layer (one codebase, every surface)");
 /* vc16/1.5.8: a slow game-over interstitial locks the result card until the ad
    settles, so a late ad can never land on top of an already-started round. */
 pending.push(async () => {
+  /* vc17/1.5.9: lift the shipped ads-off switch for this ad-lock test and
+     restore it before N6 runs. */
+  const SHIPPED_SKIP_KP = sandbox.window.FM_TESTERS_SKIP_ADS;
+  sandbox.window.FM_TESTERS_SKIP_ADS = false;
   const toMenuP = () => { if (FM.state() !== "menu") { click("homeBtn2"); pump(4); } };
   delete sandbox.window.FM_HOST;
   delete sandbox.window.AdMob;
@@ -1292,6 +1301,7 @@ pending.push(async () => {
   delete sandbox.window.FM_ADMOB_INTERSTITIAL;
   delete sandbox.window.FM_ADMOB_BANNER;
   pass("interstitial lock: card inert until the ad settles, then replay works");
+  sandbox.window.FM_TESTERS_SKIP_ADS = SHIPPED_SKIP_KP;
 });
 
 /* ================================================================== PHASE L */
@@ -2213,8 +2223,8 @@ phase("M", "Economy: diamonds, challenges, shop, profile, ranks");
        through setInv, which repaints the same way a purchase does. */
     els.freezeB.textContent = "";
     D.setInv("freeze", 0);
-    ok(els.freezeB.textContent === "1" || els.freezeB.textContent === "📺",
-       `freeze with no stock shows its free use or the ad icon ("${els.freezeB.textContent}")`);
+    ok(els.freezeB.textContent === "1" || els.freezeB.textContent === "∞" || els.freezeB.textContent === "📺",
+       `freeze with no stock shows its free use, the free-use ∞ badge or the ad icon ("${els.freezeB.textContent}")`);
     ok(els.freezeB.textContent !== "", "and the badge is never left blank");
     pass("power badges track real owned stock, not a hardcoded 1");
   }
@@ -2709,45 +2719,80 @@ phase("N", "Mid-game save / Continue + resize remap");
     pass("resize remap keeps the pile inside the rebuilt box");
   }
 
-  /* --- N6: the production build ships with ads live (no testers-phase skip) --- */
-  /* Deferred: it must run AFTER phase K's pending block restores the shipped
+  /* --- N6: the production build ships with ads disabled (vc17/1.5.9) --- */
+  /* Deferred: it runs AFTER phase K/K+ pending blocks restore the shipped
      window.FM_TESTERS_SKIP_ADS value, so the app here runs exactly as the
-     production AAB ships. Every SDK was removed by phase K, so a small AdMob
-     stub pins the native ad path and proves the gate really runs. */
+     production AAB ships. A fake native AdMob object pins the native host and
+     proves that no SDK call happens while the master switch is off. */
   pending.push(async () => {
+    const D = sandbox.window.FM_DEBUG;
     click("homeBtn2"); pump(4);
-    ok(sandbox.window.FM_TESTERS_SKIP_ADS === false, "the production build ships with window.FM_TESTERS_SKIP_ADS off");
-    ok(FM.adSkip() === false, "adsSkipped() is off in production");
+    ok(sandbox.window.FM_TESTERS_SKIP_ADS === true,
+       "the production build ships with window.FM_TESTERS_SKIP_ADS on (ads disabled)");
+    ok(FM.adSkip() === true, "adsSkipped() is on in production");
+    ok(/var\s+ADS_ENABLED\s*=\s*false\s*;/.test(PAGE_SRC) &&
+       /window\.FM_TESTERS_SKIP_ADS\s*=\s*!ADS_ENABLED\s*;/.test(PAGE_SRC),
+       "index.html wires the single master switch ADS_ENABLED=false -> FM_TESTERS_SKIP_ADS");
+    const swAt = PAGE_SRC.indexOf("window.FM_TESTERS_SKIP_ADS=!ADS_ENABLED");
+    const bridgeAt = PAGE_SRC.indexOf('<script src="admob-bridge.js"');
+    ok(swAt > -1 && bridgeAt > -1 && swAt < bridgeAt,
+       "the master switch runs before admob-bridge.js loads (bridge stays asleep)");
+    D.setDia(D.econ().dia); pump(2);   // repaint labels/economy in the shipped state
+    ok(els.adDiaBtn.style.display === "none", "production: the +50 ad diamond button is hidden");
+    ok(!/watch ad/i.test(els.continueBtn.textContent || "") &&
+       /continue with your score/i.test(els.continueBtn.textContent || ""),
+       `production: continue button has neutral copy ("${els.continueBtn.textContent}")`);
+    ok(!/watch an ad/i.test(PAGE_SRC.slice(PAGE_SRC.indexOf("popNone:"), PAGE_SRC.indexOf("popNone:") + 90)),
+       "production: the no-Pops message carries no ad wording");
     click("playBtn"); pump(6);
-    let prepared = null, shown = 0, paid = 0;
+    ok(FM.state() === "play", `production flag check runs in play (state=${FM.state()})`);
+    let prepared = 0, shown = 0, paid = 0, sdkCalls = [];
+    const sdk = (name) => () => { sdkCalls.push(name); return Promise.resolve(); };
+    sandbox.window.Capacitor = { isNativePlatform: () => true };
     sandbox.window.FM_HOST = "admob";
     sandbox.window.FM_ADMOB_REWARDED = "ca-app-pub-TEST/REWARDED";
-    sandbox.window.AdMob = {
-      prepareRewardVideoAd: (o) => { prepared = o; return Promise.resolve(); },
-      showRewardVideoAd: () => { shown++; return Promise.resolve(); },
-    };
-    FM.adRequest(function(){ paid++; });   // a power splurge without credits
-    await flush(); await flush(); pump(4);
-    ok(prepared && prepared.adId === "ca-app-pub-TEST/REWARDED", "production: a rewarded grab goes through the AdMob bridge");
-    ok(shown === 1, "production: the rewarded ad is shown exactly once");
-    ok(paid === 1, "production: the reward lands once the ad completes");
-    ok(els.adOv.classList.contains("hide"), "production: no demo overlay replaces the real ad");
-    let prepInt = null, shownInt = 0, fin = 0;
-    const shownBefore = FM.ads().shown;
     sandbox.window.FM_ADMOB_INTERSTITIAL = "ca-app-pub-TEST/INTER";
-    sandbox.window.AdMob.prepareInterstitial = (o) => { prepInt = o; return Promise.resolve(); };
-    sandbox.window.AdMob.showInterstitial = () => { shownInt++; return Promise.resolve(); };
+    sandbox.window.FM_ADMOB_BANNER = "ca-app-pub-TEST/BANNER";
+    sandbox.window.AdMob = {
+      initialize: sdk("initialize"),
+      requestConsentInfo: sdk("requestConsentInfo"),
+      prepareRewardVideoAd: () => { prepared++; sdkCalls.push("prepareRewardVideoAd"); return Promise.resolve(); },
+      showRewardVideoAd: () => { shown++; sdkCalls.push("showRewardVideoAd"); return Promise.resolve(); },
+      prepareInterstitial: sdk("prepareInterstitial"),
+      showInterstitial: sdk("showInterstitial"),
+      showBanner: sdk("showBanner"),
+      hideBanner: sdk("hideBanner"),
+    };
+    ok(FM.host() === "admob", `production: the native AdMob host is stubbed (got "${FM.host()}")`);
+    FM.adRequest(function(){ paid++; });
+    await flush(); await flush(); pump(4);
+    ok(paid === 1, "production: the reward pays instantly without an ad");
+    ok(prepared === 0 && shown === 0 && sdkCalls.length === 0,
+       `production: no rewarded SDK call is made (${sdkCalls.join(",") || "none"})`);
+    ok(els.adOv.classList.contains("hide"), "production: no ad overlay is shown");
+    let fin = 0, shownInt = 0;
+    let prepInt = 0;
+    sandbox.window.AdMob.prepareInterstitial = () => { prepInt++; sdkCalls.push("prepareInterstitial"); return Promise.resolve(); };
+    sandbox.window.AdMob.showInterstitial = () => { shownInt++; sdkCalls.push("showInterstitial"); return Promise.resolve(); };
+    const shownBefore = FM.ads().shown;
     FM.interstitial(function(){ fin++; });
     await flush(); await flush(); pump(2);
-    ok(prepInt && prepInt.adId === "ca-app-pub-TEST/INTER", "production: game-over interstitial passes its unit id");
-    ok(shownInt === 1 && fin === 1, "production: the game-over interstitial actually shows and completes");
-    ok(FM.ads().shown === shownBefore + 1, "production: the interstitial is counted");
+    ok(fin === 1, "production: the game-over interstitial completes instantly");
+    ok(prepInt === 0 && shownInt === 0 && sdkCalls.length === 0,
+       `production: no interstitial SDK call is made (${sdkCalls.join(",") || "none"})`);
+    ok(FM.ads().shown === shownBefore, "production: a skipped interstitial is not counted");
+    const bannerBefore = FM.ads().banner;
+    FM.initBanner(); await flush(); pump(2);
+    ok(sdkCalls.length === 0, `production: banner init is a no-op (${sdkCalls.join(",") || "no SDK calls"})`);
+    ok(FM.ads().banner === bannerBefore, "production: banner state is unchanged");
     delete sandbox.window.AdMob;
+    delete sandbox.window.Capacitor;
     delete sandbox.window.FM_HOST;
     delete sandbox.window.FM_ADMOB_REWARDED;
     delete sandbox.window.FM_ADMOB_INTERSTITIAL;
+    delete sandbox.window.FM_ADMOB_BANNER;
     click("homeBtn2"); pump(4);
-    pass("production build: ads are live, rewards/interstitials go through AdMob");
+    pass("production build: ads are disabled, no SDK wakes, rewards stay instant and free");
   });
 }
 

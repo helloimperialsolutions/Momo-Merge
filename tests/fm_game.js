@@ -45,6 +45,7 @@ en:{
   gameOver:"Game Over!", newRecord:"🎉 NEW RECORD!",
   thisRound:"THIS ROUND", bestScore:"👑 BEST SCORE",
   again:"↺ Play again", continueAd:"📺 Watch ad — continue with your score",
+  continueFree:"▶ Continue with your score",
   rewardAd:"Reward Ad", adSub:"Watch the ad to unlock this feature.",
   volume:"Volume", test:"🎵 Test", mute:"🔇 Mute", unmute:"🔈 Unmute",
   done:"✔ Done", close:"Close",
@@ -82,7 +83,7 @@ en:{
   tooShort:"Name needs at least 2 letters", tooLong:"Max {0} characters",
   bombReady:"Bomb loaded!", bombNone:"No bombs — buy one in the shop",
   bombAlready:"Already holding a bomb",
-  popPick:"Tap a fruit to POP it! 🎈", popNone:"No Pops left — watch an ad for one? 🎈",
+  popPick:"Tap a fruit to POP it! 🎈", popNone:"No Pops left — tap again for one! 🎈",
   popCancel:"Pop cancelled", popBombNo:"Can't pop a bomb! 💣",
   siTitle:"Save your progress",
   siBody:"Sign in with Google to keep your diamonds, challenges and best score on any device.",
@@ -1669,11 +1670,12 @@ function updatePowerUI(){
      per-round allotment PLUS anything they bought. It used to print a literal
      "1" whenever the free one was available, so buying 20 bombs in the shop
      still showed "1" and the purchase looked like it had done nothing.
-     0 means "you have none left" -> show the ad icon, which is the real cost. */
+     0 means "you have none left" -> show ∞ while ads are off (free tap) or
+     the ad icon when ads are enabled. */
   function stock(k){ return (powers[k]||0) + ((store.inv&&store.inv[k])||0); }
   function badge(id,k){
     var el=document.getElementById(id);
-    if(el) el.textContent = stock(k)>0 ? String(stock(k)) : "📺";
+    if(el) el.textContent = stock(k)>0 ? String(stock(k)) : (adsSkipped() ? "∞" : "📺");
   }
   badge("bombB","bomb"); badge("sweepB","sweep");
   badge("undoB","undo"); badge("freezeB","freeze"); badge("popB","pop");
@@ -1748,14 +1750,17 @@ function detectHost(){
   return "demo";
 }
 var HOST=detectHost();
-/* ============ TESTERS-PHASE AD SKIP (closed alpha only) ==================
-   The closed-alpha build shipped with this ON so the 12 testers could play
-   every feature without ad gates. Google Play production access was granted
-   on 16 Dec 2026, so the flag is now OFF: rewarded ads, game-over
-   interstitials and the native banner are live through this one switch.
-   Bridge side: www/admob-bridge.js reads window.FM_TESTERS_SKIP_ADS and
-   skips all SDK init while it is on; with it off the real AdMob units run. */
-window.FM_TESTERS_SKIP_ADS=false;
+/* ============ ADS-DISABLED BUILD (vc17/1.5.9) ============================
+   The real MASTER SWITCH is declared in <head> BEFORE admob-bridge.js:
+     var ADS_ENABLED=false;
+     window.FM_TESTERS_SKIP_ADS=!ADS_ENABLED;
+   Running it there makes www/admob-bridge.js bow out before it exposes
+   window.AdMob, reserves the 64px banner strip, or initialises UMP/AdMob.
+   The extracted test bundle (tests/fm_game.js) has no <head>, so mirror the
+   shipped ads-off default when the flag has not been set yet. Flip
+   ADS_ENABLED in <head> to true to restore every ad surface with no other
+   edits; the existing adsSkipped() reward-skip semantics stay unchanged. */
+if(typeof window.FM_TESTERS_SKIP_ADS==="undefined") window.FM_TESTERS_SKIP_ADS=true;
 function adsSkipped(){ return !!window.FM_TESTERS_SKIP_ADS; }
 
 /* Snapshot the state we came from. The game can legitimately be paused before
@@ -2170,7 +2175,7 @@ function refreshLabels(){
   var h3=document.getElementById("homeBtn3"); if(h3) h3.textContent=T("homeScreen");
   var h2=document.getElementById("homeBtn2"); if(h2) h2.textContent=T("homeScreen");
   var rs=document.getElementById("resumeBtn"); if(rs) rs.textContent=T("resume");
-  var cb=document.getElementById("continueBtn"); if(cb) cb.textContent=T("continueAd");
+  var cb=document.getElementById("continueBtn"); if(cb) cb.textContent=T(adsSkipped()?"continueFree":"continueAd");
   var vm=document.getElementById("volMute"); if(vm) vm.textContent = muted? T("unmute") : T("mute");
   var et=document.getElementById("endTitle"); if(et&&state==="over") et.textContent=T("gameOver");
   buildAchGrid();
@@ -3309,6 +3314,7 @@ function refreshEcon(){
     var left=adsLeftToday();
     ad.textContent=T("watchAdFor",{0:AD_DIAMONDS,1:left});
     ad.disabled=left<=0;
+    ad.style.display=adsSkipped()?"none":"";
   }
   var nb=document.getElementById("netBadge");
   if(nb) nb.textContent = netOn()? T("cloudSave") : T("localSave");
